@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a modem backend bug, UI issue, or crash
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach a **redacted** `.txt` log exported from the app's **Log -> Export Logs** action whenever possible. Do not paste unredacted IMEI/IMSI/ICCID values.
+  - type: input
+    id: device_model
+    attributes:
+      label: Device Model
+      placeholder: "e.g. Xiaomi 14T Pro (2407FPN8EG)"
+    validations:
+      required: true
+  - type: input
+    id: soc
+    attributes:
+      label: SoC / Modem
+      placeholder: "e.g. MediaTek Dimensity 9300+ (MT6989)"
+    validations:
+      required: true
+  - type: input
+    id: rom_version
+    attributes:
+      label: Android & ROM Version
+      placeholder: "e.g. Android 15 / HyperOS 2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: root_manager
+    attributes:
+      label: Root Manager
+      options:
+        - Magisk
+        - KernelSU / KernelSU-Next
+        - APatch
+        - Temporary Root (su)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & Expected vs Actual Behavior
+      placeholder: |
+        1. Open Band Selector...
+        2. Toggle band...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Exported DEBUG Log (.txt)
+      description: Paste or attach the redacted `.txt` file produced by Log -> Export Logs.
+      render: txt

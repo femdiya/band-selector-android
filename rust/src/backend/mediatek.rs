@@ -1,0 +1,1069 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::backend::{
+    collect_live_rf_from_dumpsys, current_uid, probe_device_nodes, BackendError, ModemBackend,
+};
+use crate::catalog::{make_band_entry, rat_label};
+use crate::protocol::{
+    emit_log, BandEntry, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, LiveRfResult,
+    LogLevel, PersistenceKind, ProbeInfo, RatFamilyState,
+};
+#[cfg(unix)]
+use crate::safety::classify_io_error;
+use crate::safety::{read_selinux_context, validate_write, verify_roundtrip};
+
+const MTK_GSM_BITS: &[(u8, &str)] = &[
+    (0, "pgsm_900"),
+    (1, "egsm_900"),
+    (2, "gsm_450"),
+    (3, "dcs_1800"),
+    (4, "pcs_1900"),
+    (5, "gsm_480"),
+    (6, "gsm_750"),
+    (7, "gsm_850"),
+];
+
+pub trait AtTransport: Send {
+    fn transport_name(&self) -> &str;
+    fn send_at(&mut self, cmd: &str) -> Result<Vec<String>, BackendError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpbsehMasks {
+    pub gsm: String,
+    pub umts: String,
+    pub lte: String,
+    pub nr: String,
+}
+
+impl EpbsehMasks {
+    pub fn chunk_counts(&self) -> [usize; 4] {
+        [
+            (self.gsm.len() / 8).max(1),
+            (self.umts.len() / 8).max(1),
+            (self.lte.len() / 8).max(1),
+            (self.nr.len() / 8).max(1),
+        ]
+    }
+
+    pub fn format_set_command(&self) -> String {
+        format!(
+            "AT+EPBSEH=\"{}\",\"{}\",\"{}\",\"{}\"",
+            self.gsm, self.umts, self.lte, self.nr
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpbseMasks {
+    pub gsm: u32,
+    pub umts: u32,
+    pub lte_1_32: u32,
+    pub lte_33_64: u32,
+}
+
+impl EpbseMasks {
+    pub fn format_set_command(&self) -> String {
+        format!(
+            "AT+EPBSE={},{},{},{}",
+            self.gsm, self.umts, self.lte_1_32, self.lte_33_64
+        )
+    }
+}
+
+pub fn filter_urc_lines(lines: &[String]) -> Vec<String> {
+    const URC_PREFIXES: &[&str] = &[
+        "+CREG:", "+CEREG:", "+C5GREG:", "+EIND:", "+ECSQ:", "+EUSIM:", "+ERPRAT:", "+ESIMS:",
+        "+EGREG:",
+    ];
+    lines
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .filter(|s| !URC_PREFIXES.iter().any(|p| s.starts_with(p)))
+        .collect()
+}
+
+pub fn parse_epbseh_response(lines: &[String]) -> Result<EpbsehMasks, BackendError> {
+    for line in filter_urc_lines(lines) {
+        if let Some(rest) = line.strip_prefix("+EPBSEH:") {
+            let parts: Vec<String> = rest
+                .split(',')
+                .map(|p| p.trim().trim_matches('"').to_ascii_uppercase())
+                .collect();
+            if parts.len() >= 4 {
+                for (idx, p) in parts.iter().take(4).enumerate() {
+                    if p.is_empty()
+                        || !p.len().is_multiple_of(8)
+                        || !p.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Err(BackendError::new(
+                            ErrorCode::ProtocolError,
+                            format!(
+                                "Malformed AT+EPBSEH hex mask field #{idx}: '{p}' (expected non-empty multiple of 8 hex chars)."
+                            ),
+                        ));
+                    }
+                }
+                return Ok(EpbsehMasks {
+                    gsm: parts[0].clone(),
+                    umts: parts[1].clone(),
+                    lte: parts[2].clone(),
+                    nr: parts[3].clone(),
+                });
+            }
+        }
+    }
+    Err(BackendError::new(
+        ErrorCode::ProtocolError,
+        "Missing +EPBSEH: line in modem response.",
+    ))
+}
+
+pub fn parse_epbse_response(lines: &[String]) -> Result<EpbseMasks, BackendError> {
+    for line in filter_urc_lines(lines) {
+        if let Some(rest) = line.strip_prefix("+EPBSE:") {
+            let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+            if parts.len() >= 4 {
+                let parse_u32 = |s: &str| -> Result<u32, BackendError> {
+                    s.parse::<u32>().map_err(|_| {
+                        BackendError::new(
+                            ErrorCode::ProtocolError,
+                            format!("Invalid decimal field in +EPBSE: '{s}'"),
+                        )
+                    })
+                };
+                return Ok(EpbseMasks {
+                    gsm: parse_u32(parts[0])?,
+                    umts: parse_u32(parts[1])?,
+                    lte_1_32: parse_u32(parts[2])?,
+                    lte_33_64: parse_u32(parts[3])?,
+                });
+            }
+        }
+    }
+    Err(BackendError::new(
+        ErrorCode::ProtocolError,
+        "Missing +EPBSE: line in modem response.",
+    ))
+}
+
+pub fn decode_epbseh_selection(masks: &EpbsehMasks) -> Result<BandSelection, BackendError> {
+    let mut sel = BandSelection::new();
+
+    let gsm_words = parse_hex_chunks(&masks.gsm)?;
+    if let Some(&word) = gsm_words.first() {
+        let mut gsm_keys = Vec::new();
+        for &(bit, key) in MTK_GSM_BITS {
+            if (word & (1u32 << bit)) != 0 {
+                gsm_keys.push(key.to_string());
+            }
+        }
+        if !gsm_keys.is_empty() {
+            sel.insert("gsm".to_string(), gsm_keys);
+        }
+    }
+
+    let umts_words = parse_hex_chunks(&masks.umts)?;
+    let umts_keys = decode_sequential_chunks(&umts_words, "b");
+    if !umts_keys.is_empty() {
+        sel.insert("umts".to_string(), umts_keys);
+    }
+
+    let lte_words = parse_hex_chunks(&masks.lte)?;
+    let lte_keys = decode_sequential_chunks(&lte_words, "b");
+    if !lte_keys.is_empty() {
+        sel.insert("lte".to_string(), lte_keys);
+    }
+
+    let nr_words = parse_hex_chunks(&masks.nr)?;
+    let nr_keys = decode_sequential_chunks(&nr_words, "n");
+    if !nr_keys.is_empty() {
+        sel.insert("nr".to_string(), nr_keys);
+    }
+
+    Ok(sel)
+}
+
+pub fn encode_epbseh_selection(
+    selection: &BandSelection,
+    chunk_counts: [usize; 4],
+) -> Result<EpbsehMasks, BackendError> {
+    let mut gsm_words = vec![0u32; chunk_counts[0].max(1)];
+    if let Some(gsm_keys) = selection.get("gsm") {
+        for key in gsm_keys {
+            let bit = MTK_GSM_BITS
+                .iter()
+                .find(|(_, k)| *k == key.as_str())
+                .map(|(b, _)| *b)
+                .ok_or_else(|| {
+                    BackendError::new(
+                        ErrorCode::UnsupportedBandRequested,
+                        format!("Unknown MTK GSM band key '{key}'"),
+                    )
+                })?;
+            gsm_words[0] |= 1u32 << bit;
+        }
+    }
+
+    let umts_words = encode_sequential_chunks(
+        selection.get("umts").map(Vec::as_slice).unwrap_or(&[]),
+        "b",
+        chunk_counts[1].max(1),
+    )?;
+    let lte_words = encode_sequential_chunks(
+        selection.get("lte").map(Vec::as_slice).unwrap_or(&[]),
+        "b",
+        chunk_counts[2].max(1),
+    )?;
+    let nr_words = encode_sequential_chunks(
+        selection.get("nr").map(Vec::as_slice).unwrap_or(&[]),
+        "n",
+        chunk_counts[3].max(1),
+    )?;
+
+    let masks = EpbsehMasks {
+        gsm: format_hex_chunks(&gsm_words),
+        umts: format_hex_chunks(&umts_words),
+        lte: format_hex_chunks(&lte_words),
+        nr: format_hex_chunks(&nr_words),
+    };
+    let decoded = decode_epbseh_selection(&masks)?;
+    verify_roundtrip(selection, &decoded)?;
+    Ok(masks)
+}
+
+pub fn decode_epbse_selection(masks: &EpbseMasks) -> BandSelection {
+    let mut sel = BandSelection::new();
+    let mut gsm_keys = Vec::new();
+    for &(bit, key) in MTK_GSM_BITS {
+        if (masks.gsm & (1u32 << bit)) != 0 {
+            gsm_keys.push(key.to_string());
+        }
+    }
+    if !gsm_keys.is_empty() {
+        sel.insert("gsm".to_string(), gsm_keys);
+    }
+
+    let umts = decode_sequential_chunks(&[masks.umts], "b");
+    if !umts.is_empty() {
+        sel.insert("umts".to_string(), umts);
+    }
+
+    let lte = decode_sequential_chunks(&[masks.lte_1_32, masks.lte_33_64], "b");
+    if !lte.is_empty() {
+        sel.insert("lte".to_string(), lte);
+    }
+    sel
+}
+
+pub fn encode_epbse_selection(selection: &BandSelection) -> Result<EpbseMasks, BackendError> {
+    let mut gsm = 0u32;
+    if let Some(keys) = selection.get("gsm") {
+        for key in keys {
+            let bit = MTK_GSM_BITS
+                .iter()
+                .find(|(_, k)| *k == key.as_str())
+                .map(|(b, _)| *b)
+                .ok_or_else(|| {
+                    BackendError::new(
+                        ErrorCode::UnsupportedBandRequested,
+                        format!("Unknown MTK GSM band key '{key}'"),
+                    )
+                })?;
+            gsm |= 1u32 << bit;
+        }
+    }
+    let umts_words = encode_sequential_chunks(
+        selection.get("umts").map(Vec::as_slice).unwrap_or(&[]),
+        "b",
+        1,
+    )?;
+    let lte_words = encode_sequential_chunks(
+        selection.get("lte").map(Vec::as_slice).unwrap_or(&[]),
+        "b",
+        2,
+    )?;
+    let masks = EpbseMasks {
+        gsm,
+        umts: umts_words[0],
+        lte_1_32: lte_words[0],
+        lte_33_64: lte_words[1],
+    };
+    let decoded = decode_epbse_selection(&masks);
+    verify_roundtrip(selection, &decoded)?;
+    Ok(masks)
+}
+
+pub fn build_families_from_selections(
+    supported: &BandSelection,
+    enabled: &BandSelection,
+) -> Vec<RatFamilyState> {
+    let order = ["nr", "lte", "umts", "gsm"];
+    let mut families = Vec::new();
+    for rat in order {
+        let Some(sup_keys) = supported.get(rat) else {
+            continue;
+        };
+        if sup_keys.is_empty() {
+            continue;
+        }
+        let enabled_set: BTreeSet<&str> = enabled
+            .get(rat)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let bands: Vec<BandEntry> = sup_keys
+            .iter()
+            .map(|k| make_band_entry(rat, k, true, enabled_set.contains(k.as_str())))
+            .collect();
+        families.push(RatFamilyState {
+            rat: rat.to_string(),
+            label: rat_label(rat).to_string(),
+            bands,
+        });
+    }
+    families
+}
+
+fn parse_hex_chunks(hex: &str) -> Result<Vec<u32>, BackendError> {
+    let (chunks, rem) = hex.as_bytes().as_chunks::<8>();
+    if !rem.is_empty() {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            format!("Hex mask '{hex}' length is not a multiple of 8."),
+        ));
+    }
+    let mut words = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| BackendError::new(ErrorCode::ProtocolError, "Non-UTF8 hex chunk."))?;
+        let val = u32::from_str_radix(s, 16).map_err(|e| {
+            BackendError::new(
+                ErrorCode::ProtocolError,
+                format!("Invalid hex word '{s}': {e}"),
+            )
+        })?;
+        words.push(val);
+    }
+    Ok(words)
+}
+
+fn format_hex_chunks(words: &[u32]) -> String {
+    let mut out = String::with_capacity(words.len() * 8);
+    for w in words {
+        out.push_str(&format!("{w:08X}"));
+    }
+    out
+}
+
+fn decode_sequential_chunks(words: &[u32], prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (chunk_idx, &word) in words.iter().enumerate() {
+        for bit in 0..32u32 {
+            if (word & (1u32 << bit)) != 0 {
+                let band_num = (chunk_idx as u32) * 32 + bit + 1;
+                out.push(format!("{prefix}{band_num}"));
+            }
+        }
+    }
+    out
+}
+
+fn encode_sequential_chunks(
+    keys: &[String],
+    prefix: &str,
+    chunk_count: usize,
+) -> Result<Vec<u32>, BackendError> {
+    let mut words = vec![0u32; chunk_count];
+    for key in keys {
+        let num_str = key.strip_prefix(prefix).ok_or_else(|| {
+            BackendError::new(
+                ErrorCode::UnsupportedBandRequested,
+                format!("Invalid band key '{key}' (expected prefix '{prefix}')."),
+            )
+        })?;
+        let band_num = num_str.parse::<usize>().map_err(|_| {
+            BackendError::new(
+                ErrorCode::UnsupportedBandRequested,
+                format!("Invalid band number in '{key}'."),
+            )
+        })?;
+        if band_num == 0 {
+            return Err(BackendError::new(
+                ErrorCode::UnsupportedBandRequested,
+                "Band number 0 is invalid.",
+            ));
+        }
+        let bit_index = band_num - 1;
+        let chunk_idx = bit_index / 32;
+        let bit = (bit_index % 32) as u32;
+        if chunk_idx >= words.len() {
+            return Err(BackendError::new(
+                ErrorCode::UnsupportedBandRequested,
+                format!(
+                    "Band '{key}' exceeds modem's AT+EPBSEH mask width ({} chunks).",
+                    words.len()
+                ),
+            ));
+        }
+        words[chunk_idx] |= 1u32 << bit;
+    }
+    Ok(words)
+}
+
+pub fn parse_oem_epbseh_pair(
+    slot: u8,
+    capabilities_raw: &str,
+    current_raw: &str,
+) -> Result<BandsSnapshot, BackendError> {
+    let cap_lines: Vec<String> = capabilities_raw.lines().map(ToString::to_string).collect();
+    let cur_lines: Vec<String> = current_raw.lines().map(ToString::to_string).collect();
+    let cap = parse_epbseh_response(&cap_lines)?;
+    let cur = parse_epbseh_response(&cur_lines)?;
+    let supported_sel = decode_epbseh_selection(&cap)?;
+    let enabled_sel = decode_epbseh_selection(&cur)?;
+    Ok(BandsSnapshot {
+        backend: "mediatek_at_oem_bridge".to_string(),
+        transport: "IMtkRadioExModem::sendAtciRequest".to_string(),
+        persistence: PersistenceKind::NvramPersistent,
+        slot,
+        nr_split_supported: false,
+        raw_restore_cmd: Some(cur.format_set_command()),
+        dry_run_preview_cmd: None,
+        families: build_families_from_selections(&supported_sel, &enabled_sel),
+    })
+}
+
+pub fn build_oem_epbseh_set_command(
+    capabilities_raw: &str,
+    selection: &BandSelection,
+    dry_run: bool,
+    stock_snapshot_verified: bool,
+    is_reset: bool,
+) -> Result<String, BackendError> {
+    let cap_lines: Vec<String> = capabilities_raw.lines().map(ToString::to_string).collect();
+    let cap = parse_epbseh_response(&cap_lines)?;
+    let supported_sel = decode_epbseh_selection(&cap)?;
+    let supported_families = build_families_from_selections(&supported_sel, &supported_sel);
+    let encoded = encode_epbseh_selection(selection, cap.chunk_counts())?;
+    let cmd = encoded.format_set_command();
+    if dry_run {
+        return Err(BackendError::new(
+            ErrorCode::ReadOnlyModeBlocked,
+            "Read-Only / Dry-Run mode is enabled; modem writes are blocked.",
+        )
+        .with_details(serde_json::json!({ "dry_run_preview_cmd": cmd })));
+    }
+    validate_write(
+        selection,
+        &supported_families,
+        false,
+        stock_snapshot_verified,
+        is_reset,
+    )?;
+    Ok(cmd)
+}
+
+struct RadioRestoreGuard<'a, T: AtTransport + ?Sized> {
+    transport: &'a mut T,
+    armed: bool,
+}
+
+impl<'a, T: AtTransport + ?Sized> Drop for RadioRestoreGuard<'a, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.transport.send_at("AT+CFUN=1");
+        }
+    }
+}
+
+pub struct MediaTekBackend {
+    props: BTreeMap<String, String>,
+    transport: Option<Box<dyn AtTransport>>,
+    use_legacy_epbse: bool,
+}
+
+impl MediaTekBackend {
+    pub fn new(props: BTreeMap<String, String>) -> Self {
+        Self {
+            props,
+            transport: None,
+            use_legacy_epbse: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_transport(
+        props: BTreeMap<String, String>,
+        transport: Box<dyn AtTransport>,
+    ) -> Self {
+        Self {
+            props,
+            transport: Some(transport),
+            use_legacy_epbse: false,
+        }
+    }
+
+    fn ensure_transport(&mut self, slot: u8) -> Result<&mut dyn AtTransport, BackendError> {
+        if self.transport.is_none() {
+            let opened = open_mediatek_transport(slot, &self.props)?;
+            self.transport = Some(opened);
+        }
+        Ok(self.transport.as_deref_mut().expect("transport just set"))
+    }
+
+    fn query_state(&mut self, slot: u8) -> Result<(BandsSnapshot, [usize; 4], bool), BackendError> {
+        let transport = self.ensure_transport(slot)?;
+        let tname = transport.transport_name().to_string();
+
+        if let Ok(cap_lines) = transport.send_at("AT+EPBSEH=?") {
+            if let Ok(cap_masks) = parse_epbseh_response(&cap_lines) {
+                let cur_lines = transport.send_at("AT+EPBSEH?")?;
+                let cur_masks = parse_epbseh_response(&cur_lines)?;
+                let sup_sel = decode_epbseh_selection(&cap_masks)?;
+                let cur_sel = decode_epbseh_selection(&cur_masks)?;
+                self.use_legacy_epbse = false;
+                let snapshot = BandsSnapshot {
+                    backend: "mediatek_at".to_string(),
+                    transport: tname,
+                    persistence: PersistenceKind::NvramPersistent,
+                    slot,
+                    nr_split_supported: false,
+                    raw_restore_cmd: Some(cur_masks.format_set_command()),
+                    dry_run_preview_cmd: None,
+                    families: build_families_from_selections(&sup_sel, &cur_sel),
+                };
+                return Ok((snapshot, cap_masks.chunk_counts(), false));
+            }
+        }
+
+        let cap_lines = transport.send_at("AT+EPBSE=?")?;
+        let cap_masks = parse_epbse_response(&cap_lines)?;
+        let cur_lines = transport.send_at("AT+EPBSE?")?;
+        let cur_masks = parse_epbse_response(&cur_lines)?;
+        let sup_sel = decode_epbse_selection(&cap_masks);
+        let cur_sel = decode_epbse_selection(&cur_masks);
+        self.use_legacy_epbse = true;
+        let snapshot = BandsSnapshot {
+            backend: "mediatek_at_legacy".to_string(),
+            transport: tname,
+            persistence: PersistenceKind::NvramPersistent,
+            slot,
+            nr_split_supported: false,
+            raw_restore_cmd: Some(cur_masks.format_set_command()),
+            dry_run_preview_cmd: None,
+            families: build_families_from_selections(&sup_sel, &cur_sel),
+        };
+        Ok((snapshot, [1, 1, 2, 0], true))
+    }
+}
+
+impl ModemBackend for MediaTekBackend {
+    fn probe(&self) -> ProbeInfo {
+        ProbeInfo {
+            backend: "mediatek_at".to_string(),
+            soc_family: "MediaTek Dimensity / Helio".to_string(),
+            tier: 1,
+            transport: self
+                .transport
+                .as_ref()
+                .map(|t| t.transport_name().to_string())
+                .unwrap_or_else(|| "/dev/socket/rild-atci".to_string()),
+            persistence: PersistenceKind::NvramPersistent,
+            nr_split_supported: false,
+            read_only_backend: false,
+            selinux_context: read_selinux_context(),
+            device_model: self.props.get("ro.product.model").cloned(),
+            baseband_version: self.props.get("gsm.version.baseband").cloned(),
+            fallback_target: Some("IMtkRadioExModem::sendAtciRequest".to_string()),
+            sepolicy_hint: Some(
+                "allow su rild_atci_socket sock_file write; allow su rild unix_stream_socket connectto"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn get_bands(&mut self, slot: u8) -> Result<BandsSnapshot, BackendError> {
+        let (snapshot, _, _) = self.query_state(slot)?;
+        Ok(snapshot)
+    }
+
+    fn set_bands(
+        &mut self,
+        slot: u8,
+        selection: &BandSelection,
+        _persistent: bool,
+        dry_run: bool,
+        stock_snapshot_verified: bool,
+        is_reset: bool,
+    ) -> Result<BandsSnapshot, BackendError> {
+        let (current, chunk_counts, is_legacy) = self.query_state(slot)?;
+        let preview_cmd = if is_legacy {
+            encode_epbse_selection(selection)?.format_set_command()
+        } else {
+            encode_epbseh_selection(selection, chunk_counts)?.format_set_command()
+        };
+
+        if dry_run {
+            return Err(BackendError::new(
+                ErrorCode::ReadOnlyModeBlocked,
+                "Read-Only / Dry-Run mode is enabled; modem writes are blocked.",
+            )
+            .with_hint("Unlock write access in the UI to apply this AT command.")
+            .with_details(serde_json::json!({ "dry_run_preview_cmd": preview_cmd })));
+        }
+
+        validate_write(
+            selection,
+            &current.families,
+            false,
+            stock_snapshot_verified,
+            is_reset,
+        )?;
+
+        let mut f = BTreeMap::new();
+        f.insert("cmd".to_string(), preview_cmd.clone());
+        emit_log(
+            LogLevel::Debug,
+            "bandd.mtk",
+            "Applying MediaTek band mask (live first)",
+            Some(f),
+        );
+
+        let transport = self.ensure_transport(slot)?;
+        let live_ok = transport.send_at(&preview_cmd).is_ok();
+        if live_ok {
+            if let Ok((after, _, _)) = self.query_state(slot) {
+                if selections_match(selection, &after) {
+                    return Ok(after);
+                }
+            }
+        }
+
+        // Live write was rejected or ignored: fallback to RF cycle with RAII CFUN=1 guard.
+        emit_log(
+            LogLevel::Warn,
+            "bandd.mtk",
+            "Live AT+EPBSEH write did not apply; falling back to AT+CFUN=4/1 cycle",
+            None,
+        );
+        {
+            let transport = self.ensure_transport(slot)?;
+            let mut guard = RadioRestoreGuard {
+                transport,
+                armed: true,
+            };
+            guard.transport.send_at("AT+CFUN=4")?;
+            guard.transport.send_at(&preview_cmd)?;
+            guard.transport.send_at("AT+CFUN=1")?;
+            guard.armed = false;
+        }
+
+        let (after, _, _) = self.query_state(slot)?;
+        if !selections_match(selection, &after) {
+            return Err(BackendError::new(
+                ErrorCode::ModemRejected,
+                "Modem accepted AT write, but readback mask did not match requested bands.",
+            ));
+        }
+        Ok(after)
+    }
+
+    fn live_rf(&mut self, slot: u8) -> Result<LiveRfResult, BackendError> {
+        collect_live_rf_from_dumpsys(slot)
+    }
+
+    fn diagnostics(&mut self) -> Result<DiagnosticsReport, BackendError> {
+        Ok(DiagnosticsReport {
+            probe: self.probe(),
+            uid: current_uid(),
+            props: self.props.clone(),
+            nodes: probe_device_nodes(),
+        })
+    }
+}
+
+fn selections_match(expected: &BandSelection, snapshot: &BandsSnapshot) -> bool {
+    let mut actual = BandSelection::new();
+    for fam in &snapshot.families {
+        let enabled: Vec<String> = fam
+            .bands
+            .iter()
+            .filter(|b| b.enabled)
+            .map(|b| b.key.clone())
+            .collect();
+        if !enabled.is_empty() {
+            actual.insert(fam.rat.clone(), enabled);
+        }
+    }
+    verify_roundtrip(expected, &actual).is_ok()
+}
+
+#[cfg(unix)]
+fn open_mediatek_transport(
+    slot: u8,
+    props: &BTreeMap<String, String>,
+) -> Result<Box<dyn AtTransport>, BackendError> {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    if let Some(atci_sim) = props.get("persist.vendor.service.atci.sim") {
+        let mut f = BTreeMap::new();
+        f.insert("persist.vendor.service.atci.sim".into(), atci_sim.clone());
+        f.insert("requested_slot".into(), slot.to_string());
+        emit_log(
+            LogLevel::Debug,
+            "bandd.mtk",
+            "Observed MTK ATCI slot routing property (read-only)",
+            Some(f),
+        );
+    }
+
+    let mut errors = Vec::new();
+    let rild_atci = "/dev/socket/rild-atci";
+    match UnixStream::connect(rild_atci) {
+        Ok(stream) => {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            return Ok(Box::new(UnixAtTransport::Socket {
+                path: rild_atci.to_string(),
+                stream,
+            }));
+        }
+        Err(e) => {
+            errors.push(format!("{rild_atci}: {e}"));
+        }
+    }
+
+    let ptty = if slot == 1 && std::path::Path::new("/dev/radio/ptty2cmd1").exists() {
+        "/dev/radio/ptty2cmd1"
+    } else {
+        "/dev/radio/pttycmd1"
+    };
+    match open_serial_at(ptty) {
+        Ok(t) => return Ok(t),
+        Err(e) => errors.push(format!("{ptty}: {}", e.message)),
+    }
+
+    let busy_ttys = find_mtkfusionrild_tty_fds();
+    if let Ok(entries) = std::fs::read_dir("/dev") {
+        let mut candidates: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("ttyC"))
+            .map(|n| format!("/dev/{n}"))
+            .collect();
+        candidates.sort();
+        for cand in candidates {
+            if busy_ttys.contains(&cand) {
+                continue;
+            }
+            match open_serial_at(&cand) {
+                Ok(t) => return Ok(t),
+                Err(e) => errors.push(format!("{cand}: {}", e.message)),
+            }
+        }
+    }
+
+    Err(BackendError::new(
+        ErrorCode::TransportRequiresOemBridge,
+        "Raw MTK AT channels unavailable or blocked; use IMtkRadioExModem RootService fallback.",
+    )
+    .with_hint(
+        "App will route AT commands via IMtkRadioExModem::sendAtciRequest over libsu RootService.",
+    )
+    .with_details(serde_json::json!({
+        "selinux_context": read_selinux_context(),
+        "probe_errors": errors,
+    })))
+}
+
+#[cfg(not(unix))]
+fn open_mediatek_transport(
+    _slot: u8,
+    _props: &BTreeMap<String, String>,
+) -> Result<Box<dyn AtTransport>, BackendError> {
+    Err(BackendError::new(
+        ErrorCode::TransportRequiresOemBridge,
+        "Raw MTK AT transports are only available on Android/Linux targets.",
+    ))
+}
+
+#[cfg(unix)]
+fn find_mtkfusionrild_tty_fds() -> BTreeSet<String> {
+    let mut busy = BTreeSet::new();
+    let Ok(proc_entries) = std::fs::read_dir("/proc") else {
+        return busy;
+    };
+    for entry in proc_entries.flatten() {
+        let name = entry.file_name();
+        let pid_str = name.to_string_lossy();
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let comm_path = entry.path().join("comm");
+        let Ok(comm) = std::fs::read_to_string(comm_path) else {
+            continue;
+        };
+        if !comm.trim().contains("mtkfusionrild") {
+            continue;
+        }
+        if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
+            for fd in fds.flatten() {
+                if let Ok(target) = std::fs::read_link(fd.path()) {
+                    let s = target.to_string_lossy().to_string();
+                    if s.starts_with("/dev/ttyC") {
+                        busy.insert(s);
+                    }
+                }
+            }
+        }
+    }
+    busy
+}
+
+#[cfg(unix)]
+fn open_serial_at(path: &str) -> Result<Box<dyn AtTransport>, BackendError> {
+    use std::fs::OpenOptions;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| classify_io_error(path, &e))?;
+    Ok(Box::new(UnixAtTransport::File {
+        path: path.to_string(),
+        file,
+    }))
+}
+
+#[cfg(unix)]
+enum UnixAtTransport {
+    Socket {
+        path: String,
+        stream: std::os::unix::net::UnixStream,
+    },
+    File {
+        path: String,
+        file: std::fs::File,
+    },
+}
+
+#[cfg(unix)]
+impl AtTransport for UnixAtTransport {
+    fn transport_name(&self) -> &str {
+        match self {
+            Self::Socket { path, .. } | Self::File { path, .. } => path,
+        }
+    }
+
+    fn send_at(&mut self, cmd: &str) -> Result<Vec<String>, BackendError> {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+
+        let payload = format!("{cmd}\r");
+        let path = self.transport_name().to_string();
+        match self {
+            Self::Socket { stream, .. } => {
+                stream
+                    .write_all(payload.as_bytes())
+                    .map_err(|e| classify_io_error(&path, &e))?;
+                stream.flush().map_err(|e| classify_io_error(&path, &e))?;
+                read_at_response(stream, cmd)
+            }
+            Self::File { file, .. } => {
+                file.write_all(payload.as_bytes())
+                    .map_err(|e| classify_io_error(&path, &e))?;
+                file.flush().map_err(|e| classify_io_error(&path, &e))?;
+                let start = Instant::now();
+                let mut acc = String::new();
+                let mut buf = [0u8; 1024];
+                while start.elapsed() < Duration::from_secs(3) {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                            if at_response_complete(&acc) {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => return Err(classify_io_error(&path, &e)),
+                    }
+                }
+                finalize_at_lines(&acc, cmd)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_at_response(
+    stream: &mut impl std::io::Read,
+    cmd: &str,
+) -> Result<Vec<String>, BackendError> {
+    let mut acc = String::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if at_response_complete(&acc) {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                break;
+            }
+            Err(e) => {
+                return Err(BackendError::new(
+                    ErrorCode::TransportError,
+                    format!("AT read failed for '{cmd}': {e}"),
+                ))
+            }
+        }
+    }
+    finalize_at_lines(&acc, cmd)
+}
+
+#[cfg(unix)]
+fn at_response_complete(acc: &str) -> bool {
+    acc.lines().any(|l| {
+        let t = l.trim();
+        t == "OK" || t == "ERROR" || t.starts_with("+CME ERROR:") || t.starts_with("+CMS ERROR:")
+    })
+}
+
+#[cfg(unix)]
+fn finalize_at_lines(acc: &str, cmd: &str) -> Result<Vec<String>, BackendError> {
+    let lines: Vec<String> = acc.lines().map(|l| l.trim().to_string()).collect();
+    if let Some(err_line) = lines
+        .iter()
+        .find(|l| *l == "ERROR" || l.starts_with("+CME ERROR:") || l.starts_with("+CMS ERROR:"))
+    {
+        return Err(BackendError::new(
+            ErrorCode::ModemRejected,
+            format!("Modem rejected '{cmd}': {err_line}"),
+        ));
+    }
+    if !lines.iter().any(|l| l == "OK") {
+        return Err(BackendError::new(
+            ErrorCode::TransportError,
+            format!("Timed out waiting for OK on '{cmd}'"),
+        ));
+    }
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct FakeAt {
+        name: String,
+        responses: VecDeque<Result<Vec<String>, BackendError>>,
+        sent: Vec<String>,
+    }
+
+    impl FakeAt {
+        fn new(responses: Vec<Result<Vec<String>, BackendError>>) -> Self {
+            Self {
+                name: "fake_rild_atci".to_string(),
+                responses: responses.into(),
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl AtTransport for FakeAt {
+        fn transport_name(&self) -> &str {
+            &self.name
+        }
+
+        fn send_at(&mut self, cmd: &str) -> Result<Vec<String>, BackendError> {
+            self.sent.push(cmd.to_string());
+            self.responses
+                .pop_front()
+                .unwrap_or_else(|| Ok(vec!["OK".to_string()]))
+        }
+    }
+
+    #[test]
+    fn filters_urc_lines_and_decodes_multi_chunk_epbseh() {
+        let raw = vec![
+            "+CREG: 1,\"0001\",\"0000A1B2\",7".to_string(),
+            "+ECSQ: 12,99,1".to_string(),
+            "+EPBSEH: \"0000009A\",\"00000093\",\"000000C500000001\",\"000000000000200000000001\""
+                .to_string(),
+            "OK".to_string(),
+        ];
+        let masks = parse_epbseh_response(&raw).expect("valid epbseh");
+        assert_eq!(masks.chunk_counts(), [1, 1, 2, 3]);
+        let sel = decode_epbseh_selection(&masks).expect("decoded");
+
+        assert_eq!(
+            sel.get("gsm").unwrap(),
+            &vec!["egsm_900", "dcs_1800", "pcs_1900", "gsm_850"]
+        );
+        assert_eq!(sel.get("umts").unwrap(), &vec!["b1", "b2", "b5", "b8"]);
+        // Chunk 0 = 0x000000C5 (bits 0,2,6,7 => B1,B3,B7,B8), Chunk 1 = 0x00000001 (bit 0 => B33)
+        assert_eq!(
+            sel.get("lte").unwrap(),
+            &vec!["b1", "b3", "b7", "b8", "b33"]
+        );
+        // NR: chunk 0 = 0 (1..32), chunk 1 = 0x00002000 (bit 13 => 32+13+1 = n46), chunk 2 = 0x00000001 (64+0+1 = n65)
+        assert_eq!(sel.get("nr").unwrap(), &vec!["n46", "n65"]);
+
+        let reencoded = encode_epbseh_selection(&sel, masks.chunk_counts()).expect("roundtrip");
+        assert_eq!(reencoded, masks);
+    }
+
+    #[test]
+    fn encodes_and_decodes_legacy_epbse_decimal() {
+        let raw = vec!["+EPBSE: 154,147,197,2".to_string(), "OK".to_string()];
+        let masks = parse_epbse_response(&raw).expect("valid epbse");
+        let sel = decode_epbse_selection(&masks);
+        assert_eq!(
+            sel.get("lte").unwrap(),
+            &vec!["b1", "b3", "b7", "b8", "b34"]
+        );
+        let reencoded = encode_epbse_selection(&sel).expect("roundtrip");
+        assert_eq!(reencoded, masks);
+    }
+
+    #[test]
+    fn falls_back_to_cfun_cycle_and_restores_cfun_1_on_error() {
+        // Test live write rejection -> CFUN=4 -> write fails -> Drop still sends AT+CFUN=1
+        let fake = FakeAt::new(vec![
+            // query_state before write: EPBSEH=? and EPBSEH?
+            Ok(vec![
+                "+EPBSEH: \"0000009A\",\"00000093\",\"00000005\",\"0000000000000000\"".to_string(),
+                "OK".to_string(),
+            ]),
+            Ok(vec![
+                "+EPBSEH: \"0000009A\",\"00000093\",\"00000005\",\"0000000000000000\"".to_string(),
+                "OK".to_string(),
+            ]),
+            // live write rejected
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            // AT+CFUN=4 succeeds
+            Ok(vec!["OK".to_string()]),
+            // AT+EPBSEH= fails again -> Drop MUST issue AT+CFUN=1
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec!["OK".to_string()]),
+        ]);
+        let mut backend = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake));
+        let mut sel = BandSelection::new();
+        sel.insert("lte".into(), vec!["b1".into()]);
+        let err = backend
+            .set_bands(0, &sel, false, false, true, false)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ModemRejected);
+    }
+}

@@ -1,0 +1,10 @@
+name: "Band Selector CodeQL Config"
+paths-ignore:
+  - "build/**"
+  - ".dart_tool/**"
+  - ".codegraph/**"
+  - "rust/target/**"
+  - "android/.gradle/**"
+  - "android/build/**"
+  - "android/app/build/**"
+  - "android/app/src/main/jniLibs/**"

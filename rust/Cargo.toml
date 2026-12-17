@@ -1,0 +1,24 @@
+[package]
+name = "bandd"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Isolated root daemon for cellular frequency band selection on Android"
+
+[[bin]]
+name = "bandd"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

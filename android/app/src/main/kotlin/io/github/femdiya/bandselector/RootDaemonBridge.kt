@@ -1,0 +1,311 @@
+package io.github.femdiya.bandselector
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.topjohnwu.superuser.Shell
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.time.Instant
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+class RootDaemonBridge(
+    private val context: Context,
+    messenger: BinaryMessenger,
+) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
+
+    private val methodChannel = MethodChannel(messenger, "io.github.femdiya.bandselector/daemon")
+    private val eventChannel = EventChannel(messenger, "io.github.femdiya.bandselector/events")
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val writeLock = Any()
+    private val requestId = AtomicLong(1)
+    private val pending = ConcurrentHashMap<Long, CompletableFuture<Map<String, Any?>>>()
+
+    @Volatile
+    private var eventSink: EventChannel.EventSink? = null
+
+    @Volatile
+    private var process: Process? = null
+
+    @Volatile
+    private var stdinWriter: BufferedWriter? = null
+
+    init {
+        methodChannel.setMethodCallHandler(this)
+        eventChannel.setStreamHandler(this)
+    }
+
+    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        eventSink = events
+    }
+
+    override fun onCancel(arguments: Any?) {
+        eventSink = null
+    }
+
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "rootStatus" -> executor.execute {
+                val info = queryRootStatus()
+                mainHandler.post { result.success(info) }
+            }
+
+            "start" -> {
+                val mockProfile = call.argument<String>("mockProfile")
+                executor.execute {
+                    try {
+                        val info = startDaemon(mockProfile)
+                        mainHandler.post { result.success(info) }
+                    } catch (e: Exception) {
+                        mainHandler.post {
+                            result.error("DAEMON_START_FAILED", e.message ?: "Failed to start bandd", null)
+                        }
+                    }
+                }
+            }
+
+            "request" -> {
+                @Suppress("UNCHECKED_CAST")
+                val payload = call.arguments as? Map<String, Any?>
+                if (payload == null) {
+                    result.error("INVALID_ARGS", "Expected map payload for daemon request", null)
+                    return
+                }
+                val timeoutMs = ((call.argument<Number>("timeoutMs")?.toLong()) ?: 12_000L)
+                    .coerceIn(1_000L, 60_000L)
+                executor.execute {
+                    try {
+                        val resp = sendRequest(payload, timeoutMs)
+                        mainHandler.post { result.success(resp) }
+                    } catch (e: Exception) {
+                        mainHandler.post {
+                            result.error("DAEMON_REQUEST_FAILED", e.message ?: "Daemon request failed", null)
+                        }
+                    }
+                }
+            }
+
+            "stop" -> executor.execute {
+                stopDaemon()
+                mainHandler.post { result.success(true) }
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun queryRootStatus(): Map<String, Any?> {
+        val shell = Shell.getShell()
+        val granted = Shell.isAppGrantedRoot() == true
+        var selinux = "unknown"
+        var manager = "none"
+        if (granted) {
+            val res = Shell.cmd(
+                "id -Z 2>/dev/null || cat /proc/self/attr/current 2>/dev/null || echo unknown",
+                "if command -v magisk >/dev/null 2>&1; then magisk -v; elif command -v ksud >/dev/null 2>&1; then ksud -V; elif command -v apd >/dev/null 2>&1; then apd -V; else echo su; fi",
+            ).exec()
+            if (res.out.isNotEmpty()) {
+                selinux = res.out[0].trim()
+            }
+            if (res.out.size > 1) {
+                manager = res.out[1].trim()
+            }
+        }
+        emitBridgeLog(
+            "DEBUG",
+            "Root probe complete: granted=$granted manager=$manager selinux=$selinux",
+        )
+        return mapOf(
+            "granted" to granted,
+            "isRoot" to shell.isRoot,
+            "selinux" to selinux,
+            "manager" to manager,
+        )
+    }
+
+    private fun startDaemon(mockProfile: String?): Map<String, Any?> {
+        stopDaemon()
+
+        val binFile = File(context.applicationInfo.nativeLibraryDir, "libbandd.so").canonicalFile
+        if (!binFile.exists() || !binFile.canExecute()) {
+            throw IllegalStateException("bandd binary missing or not executable at ${binFile.path}")
+        }
+        if (!Regex("^[A-Za-z0-9/._-]+$").matches(binFile.path)) {
+            throw IllegalStateException("Unsafe native binary path: ${binFile.path}")
+        }
+
+        val proc: Process
+        val mode: String
+        if (!mockProfile.isNullOrBlank()) {
+            if (!Regex("^[a-z0-9_]+$").matches(mockProfile)) {
+                throw IllegalArgumentException("Invalid mock profile")
+            }
+            emitBridgeLog("INFO", "Starting bandd in mock mode ($mockProfile)")
+            proc = ProcessBuilder(binFile.path, "--mock=$mockProfile").start()
+            mode = "mock:$mockProfile"
+        } else {
+            val shell = Shell.getShell()
+            if (Shell.isAppGrantedRoot() != true || !shell.isRoot) {
+                throw IllegalStateException("Root access (su) was not granted")
+            }
+            emitBridgeLog("INFO", "Starting isolated root bandd daemon")
+            proc = ProcessBuilder("su", "-c", "exec '${binFile.path}'").start()
+            mode = "root"
+        }
+
+        process = proc
+        stdinWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+
+        executor.execute { readStdoutLoop(proc) }
+        executor.execute { readStderrLoop(proc) }
+
+        return mapOf(
+            "started" to true,
+            "mode" to mode,
+            "binaryPath" to binFile.path,
+        )
+    }
+
+    private fun sendRequest(payload: Map<String, Any?>, timeoutMs: Long): Map<String, Any?> {
+        val writer = stdinWriter ?: throw IllegalStateException("Daemon process is not running")
+        val id = requestId.getAndIncrement()
+        val json = JSONObject(payload)
+        json.put("id", id)
+        json.remove("timeoutMs")
+
+        val future = CompletableFuture<Map<String, Any?>>()
+        pending[id] = future
+
+        try {
+            synchronized(writeLock) {
+                writer.write(json.toString())
+                writer.newLine()
+                writer.flush()
+            }
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } finally {
+            pending.remove(id)
+        }
+    }
+
+    private fun readStdoutLoop(proc: Process) {
+        try {
+            BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
+                    try {
+                        val obj = JSONObject(trimmed)
+                        if (obj.optString("event") == "log") {
+                            val map = jsonObjectToMap(obj)
+                            mainHandler.post { eventSink?.success(map) }
+                        } else if (obj.has("id")) {
+                            val id = obj.getLong("id")
+                            val map = jsonObjectToMap(obj)
+                            pending.remove(id)?.complete(map)
+                        }
+                    } catch (e: Exception) {
+                        emitBridgeLog("DEBUG", "Non-JSON daemon stdout line: $trimmed")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            emitBridgeLog("DEBUG", "Daemon stdout closed: ${e.message}")
+        } finally {
+            val err = IllegalStateException("bandd process closed stdout")
+            pending.values.forEach { it.completeExceptionally(err) }
+            pending.clear()
+        }
+    }
+
+    private fun readStderrLoop(proc: Process) {
+        try {
+            BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isNotBlank()) {
+                        emitBridgeLog("DEBUG", "bandd.stderr: $line")
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopDaemon() {
+        val proc = process
+        process = null
+        val writer = stdinWriter
+        stdinWriter = null
+        try {
+            writer?.close()
+        } catch (_: Exception) {
+        }
+        if (proc != null) {
+            try {
+                if (!proc.waitFor(1200, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                }
+            } catch (_: Exception) {
+                proc.destroyForcibly()
+            }
+        }
+    }
+
+    fun dispose() {
+        stopDaemon()
+        executor.shutdownNow()
+    }
+
+    private fun emitBridgeLog(level: String, msg: String) {
+        val map = mapOf(
+            "event" to "log",
+            "ts" to Instant.now().toString(),
+            "level" to level,
+            "src" to "android.bridge",
+            "msg" to msg,
+        )
+        mainHandler.post { eventSink?.success(map) }
+    }
+
+    private fun jsonObjectToMap(obj: JSONObject): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out[k] = fromJsonValue(obj.get(k))
+        }
+        return out
+    }
+
+    private fun jsonArrayToList(arr: JSONArray): List<Any?> {
+        val out = ArrayList<Any?>(arr.length())
+        for (i in 0 until arr.length()) {
+            out.add(fromJsonValue(arr.get(i)))
+        }
+        return out
+    }
+
+    private fun fromJsonValue(v: Any?): Any? = when (v) {
+        JSONObject.NULL -> null
+        is JSONObject -> jsonObjectToMap(v)
+        is JSONArray -> jsonArrayToList(v)
+        else -> v
+    }
+}
