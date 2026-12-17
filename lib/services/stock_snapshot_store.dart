@@ -10,19 +10,42 @@ class StockSnapshotStore {
 
   final Future<Directory> Function()? _dirProvider;
 
-  Future<File> _slotFile(int slot) async {
+  String _sanitizeBackend(String backend) {
+    final trimmed = backend.trim();
+    if (trimmed.isEmpty) {
+      throw const DaemonException(
+        code: 'stock_snapshot_required',
+        message: 'Stock snapshot requires a non-empty backend identifier.',
+      );
+    }
+    return trimmed.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+  }
+
+  Future<Directory> _snapshotsDir() async {
     final base = _dirProvider != null
         ? await _dirProvider()
         : await getApplicationSupportDirectory();
     final dir = Directory('${base.path}${Platform.pathSeparator}snapshots');
     await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<File> _scopedSlotFile(int slot, String backend) async {
+    final dir = await _snapshotsDir();
+    final safeBackend = _sanitizeBackend(backend);
+    return File(
+      '${dir.path}${Platform.pathSeparator}stock_snapshot_${safeBackend}_slot_$slot.json',
+    );
+  }
+
+  Future<File> _legacySlotFile(int slot) async {
+    final dir = await _snapshotsDir();
     return File(
       '${dir.path}${Platform.pathSeparator}stock_snapshot_slot_$slot.json',
     );
   }
 
-  Future<StockSnapshot?> load(int slot) async {
-    final file = await _slotFile(slot);
+  Future<StockSnapshot?> _readSnapshot(File file) async {
     if (!await file.exists()) return null;
     try {
       final raw = await file.readAsString();
@@ -33,8 +56,35 @@ class StockSnapshotStore {
     }
   }
 
+  Future<StockSnapshot?> load(int slot, {required String backend}) async {
+    if (backend.trim().isEmpty) return null;
+    final scoped = await _scopedSlotFile(slot, backend);
+    if (await scoped.exists()) {
+      final loaded = await _readSnapshot(scoped);
+      if (loaded != null &&
+          loaded.slot == slot &&
+          loaded.backend == backend &&
+          loaded.selection.isNotEmpty) {
+        return loaded;
+      }
+      return null;
+    }
+    if (!backend.startsWith('mock_')) {
+      final legacy = await _legacySlotFile(slot);
+      final loaded = await _readSnapshot(legacy);
+      if (loaded != null &&
+          loaded.slot == slot &&
+          loaded.backend == backend &&
+          !loaded.backend.startsWith('mock_') &&
+          loaded.selection.isNotEmpty) {
+        return loaded;
+      }
+    }
+    return null;
+  }
+
   Future<StockSnapshot> saveAtomicAndVerify(StockSnapshot snapshot) async {
-    final target = await _slotFile(snapshot.slot);
+    final target = await _scopedSlotFile(snapshot.slot, snapshot.backend);
     final tmp = File('${target.path}.tmp');
     final encoded = const JsonEncoder.withIndent('  ').convert(snapshot.toJson());
 
@@ -56,10 +106,12 @@ class StockSnapshotStore {
     final verified = StockSnapshot.fromJson(
       jsonDecode(verifyRaw) as Map<String, dynamic>,
     );
-    if (verified.selection.isEmpty) {
+    if (verified.slot != snapshot.slot ||
+        verified.backend != snapshot.backend ||
+        verified.selection.isEmpty) {
       throw const DaemonException(
         code: 'stock_snapshot_required',
-        message: 'Verified stock snapshot cannot be empty.',
+        message: 'Verified stock snapshot failed slot/backend verification.',
       );
     }
     return verified;

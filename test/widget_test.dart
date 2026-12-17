@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:band_selector/main.dart';
+import 'package:band_selector/models/band_models.dart';
 import 'package:band_selector/services/log_store.dart';
 import 'package:band_selector/services/stock_snapshot_store.dart';
 import 'package:band_selector/state/band_controller.dart';
@@ -60,4 +62,98 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Silent background DEBUG trace'), findsOneWidget);
   });
+
+  testWidgets('Dual SIM selector disables while busy and stays visible on failed slot switch', (
+    WidgetTester tester,
+  ) async {
+    final logs = LogStore();
+    final backend = FakeBandBackend();
+    backend.slots = const [
+      SimSlotInfo(
+        slot: 0,
+        subscriptionId: 1,
+        displayName: 'Carrier A',
+        carrierName: 'Carrier A',
+        mcc: '001',
+        mnc: '01',
+      ),
+      SimSlotInfo(
+        slot: 1,
+        subscriptionId: 2,
+        displayName: 'Carrier B',
+        carrierName: 'Carrier B',
+        mcc: '001',
+        mnc: '02',
+      ),
+    ];
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: _MemoryStockSnapshotStore(),
+    );
+    addTearDown(() {
+      ctrl.dispose();
+      backend.dispose();
+    });
+
+    await ctrl.initialize();
+    await tester.pumpWidget(BandSelectorApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    expect(find.text('SIM 1 (Carrier A)'), findsOneWidget);
+    expect(find.text('SIM 2 (Carrier B)'), findsOneWidget);
+
+    // While busy, SegmentedButton must disable selection changes.
+    final completer = Completer<BandsSnapshot>();
+    backend.customGetBands = (_) => completer.future;
+    final refreshFuture = ctrl.refreshBands();
+    await tester.pump();
+    final busySeg = tester.widget<SegmentedButton<int>>(
+      find.byType(SegmentedButton<int>),
+    );
+    expect(busySeg.onSelectionChanged, isNull);
+
+    backend.customGetBands = null;
+    completer.complete(await backend.getBands(0));
+    await refreshFuture;
+    await tester.pumpAndSettle();
+
+    // Failing switch to SIM 2 keeps selector visible so user can tap back to SIM 1.
+    backend.customGetBands = (slot) async {
+      if (slot == 1) {
+        throw const DaemonException(
+          code: 'transport_error',
+          message: 'SIM 2 unavailable',
+        );
+      }
+      backend.customGetBands = null;
+      return backend.getBands(slot);
+    };
+    await tester.tap(find.text('SIM 2 (Carrier B)'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('SIM 2 unavailable'), findsOneWidget);
+    expect(find.text('SIM 1 (Carrier A)'), findsOneWidget);
+    expect(ctrl.snapshot, isNull);
+
+    await tester.tap(find.text('SIM 1 (Carrier A)'));
+    await tester.pumpAndSettle();
+    expect(ctrl.snapshot?.slot, 0);
+    expect(find.text('Live: B3'), findsOneWidget);
+  });
+}
+
+class _MemoryStockSnapshotStore extends StockSnapshotStore {
+  final Map<String, StockSnapshot> _store = {};
+
+  @override
+  Future<StockSnapshot?> load(int slot, {required String backend}) async {
+    return _store['$backend:$slot'];
+  }
+
+  @override
+  Future<StockSnapshot> saveAtomicAndVerify(StockSnapshot snapshot) async {
+    _store['${snapshot.backend}:${snapshot.slot}'] = snapshot;
+    return snapshot;
+  }
 }

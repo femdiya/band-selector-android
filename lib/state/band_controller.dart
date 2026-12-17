@@ -38,7 +38,44 @@ class BandController extends ChangeNotifier {
   List<LiveChannelBand> _liveChannels = const [];
   int _selectedSlot = 0;
 
+  final Map<int, StockSnapshot> _mockStockSnapshots = {};
   Map<String, Set<String>> _staged = {};
+
+  bool _isMockBackend(String backend) =>
+      _activeMockProfile != null || backend.startsWith('mock_');
+
+  void _clearSlotState() {
+    _snapshot = null;
+    _staged = {};
+    _stockSnapshot = null;
+    _liveChannels = const [];
+    _lastNotice = null;
+  }
+
+  bool _isValidStockSnapshot(StockSnapshot existing, BandsSnapshot snap) {
+    if (existing.slot != snap.slot ||
+        existing.backend != snap.backend ||
+        existing.selection.isEmpty) {
+      return false;
+    }
+    final supportedByRat = <String, Set<String>>{
+      for (final fam in snap.families)
+        fam.rat: fam.bands
+            .where((b) => b.supported)
+            .map((b) => b.key)
+            .toSet(),
+    };
+    var bandCount = 0;
+    for (final entry in existing.selection.entries) {
+      final supported = supportedByRat[entry.key];
+      if (supported == null) return false;
+      for (final key in entry.value) {
+        if (!supported.contains(key)) return false;
+        bandCount++;
+      }
+    }
+    return bandCount > 0;
+  }
 
   bool get busy => _busy;
   bool get readOnlyMode => _readOnlyMode;
@@ -125,11 +162,16 @@ class BandController extends ChangeNotifier {
   }
 
   Future<void> initialize({String? mockProfile}) async {
+    if (_busy) return;
     _logSub ??= _backend.logEvents.listen(_logs.logFromEvent);
     _activeMockProfile = mockProfile;
+    _probe = null;
+    _simSlots = const [];
+    _selectedSlot = 0;
+    _mockStockSnapshots.clear();
+    _clearSlotState();
     _busy = true;
     _lastError = null;
-    _lastNotice = null;
     notifyListeners();
 
     try {
@@ -157,7 +199,7 @@ class BandController extends ChangeNotifier {
         'transport': _probe!.transport,
       });
 
-      await refreshBands(keepStaged: false);
+      await _loadBandsForSlot(_selectedSlot, keepStaged: false);
     } on DaemonException catch (e) {
       _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
       _logs.error('controller', 'Init failed (${e.code}): ${e.message}');
@@ -173,6 +215,7 @@ class BandController extends ChangeNotifier {
   Future<void> startMockMode(String profile) => initialize(mockProfile: profile);
 
   void setReadOnlyMode(bool readOnly) {
+    if (_busy) return;
     _readOnlyMode = readOnly;
     _logs.info(
       'controller',
@@ -184,29 +227,25 @@ class BandController extends ChangeNotifier {
   }
 
   Future<void> selectSlot(int slot) async {
-    if (_selectedSlot == slot) return;
+    if (_busy || _selectedSlot == slot) return;
     _selectedSlot = slot;
+    _clearSlotState();
     _logs.info('controller', 'Switched active SIM slot to SIM ${slot + 1}');
-    await refreshBands(keepStaged: false);
+    await _runSlotLoad(slot, keepStaged: false);
   }
 
   Future<void> refreshBands({bool keepStaged = false}) async {
+    if (_busy) return;
+    await _runSlotLoad(_selectedSlot, keepStaged: keepStaged);
+  }
+
+  Future<void> _runSlotLoad(int targetSlot, {required bool keepStaged}) async {
     _busy = true;
     _lastError = null;
     notifyListeners();
 
     try {
-      final snap = await _backend.getBands(_selectedSlot);
-      _snapshot = snap;
-      if (!keepStaged) {
-        _staged = snap.toEnabledSets();
-      }
-      _liveChannels = await _backend.liveRf(_selectedSlot);
-      await _ensureStockSnapshotSaved(snap);
-      _logs.debug('controller', 'Loaded bands for slot $_selectedSlot', {
-        'families': snap.families.length.toString(),
-        'live_channels': _liveChannels.length.toString(),
-      });
+      await _loadBandsForSlot(targetSlot, keepStaged: keepStaged);
     } on DaemonException catch (e) {
       _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
       _logs.error('controller', 'Band refresh failed (${e.code}): ${e.message}');
@@ -219,7 +258,32 @@ class BandController extends ChangeNotifier {
     }
   }
 
+  Future<void> _loadBandsForSlot(
+    int targetSlot, {
+    required bool keepStaged,
+  }) async {
+    final snap = await _backend.getBands(targetSlot);
+    if (snap.slot != targetSlot) {
+      throw DaemonException(
+        code: 'protocol_error',
+        message:
+            'Modem returned slot ${snap.slot} for requested slot $targetSlot.',
+      );
+    }
+    _snapshot = snap;
+    if (!keepStaged) {
+      _staged = snap.toEnabledSets();
+    }
+    _liveChannels = await _backend.liveRf(targetSlot);
+    await _ensureStockSnapshotSaved(snap);
+    _logs.debug('controller', 'Loaded bands for slot $targetSlot', {
+      'families': snap.families.length.toString(),
+      'live_channels': _liveChannels.length.toString(),
+    });
+  }
+
   void toggleBand(String rat, String key, bool enabled) {
+    if (_busy) return;
     final next = Set<String>.from(_staged[rat] ?? const <String>{});
     if (enabled) {
       next.add(key);
@@ -232,6 +296,7 @@ class BandController extends ChangeNotifier {
   }
 
   void selectAllForFamily(String rat) {
+    if (_busy) return;
     final fam = _snapshot?.families.where((f) => f.rat == rat).firstOrNull;
     if (fam == null) return;
     final allSupported = fam.bands
@@ -244,12 +309,14 @@ class BandController extends ChangeNotifier {
   }
 
   void deselectAllForFamily(String rat) {
+    if (_busy) return;
     _staged = Map<String, Set<String>>.from(_staged)..[rat] = <String>{};
     _logs.debug('controller', 'Staged Deselect All for $rat');
     notifyListeners();
   }
 
   void discardChanges() {
+    if (_busy) return;
     final snap = _snapshot;
     if (snap == null) return;
     _staged = snap.toEnabledSets();
@@ -259,6 +326,7 @@ class BandController extends ChangeNotifier {
   }
 
   Future<bool> applyChanges() async {
+    if (_busy) return false;
     final err = validationError;
     if (err != null) {
       _lastError = err;
@@ -266,7 +334,9 @@ class BandController extends ChangeNotifier {
       return false;
     }
     final snap = _snapshot;
-    if (snap == null) return false;
+    if (snap == null || snap.slot != _selectedSlot) return false;
+    final targetSlot = snap.slot;
+    final diff = pendingDiffCounts;
 
     final selection = <String, List<String>>{};
     for (final fam in snap.families) {
@@ -288,11 +358,13 @@ class BandController extends ChangeNotifier {
       if (_readOnlyMode) {
         try {
           await _backend.setBands(
-            slot: _selectedSlot,
+            slot: targetSlot,
             selection: selection,
             persistent: false,
             dryRun: true,
-            stockSnapshotVerified: _stockSnapshot != null,
+            stockSnapshotVerified:
+                _stockSnapshot != null &&
+                _isValidStockSnapshot(_stockSnapshot!, snap),
           );
         } on DaemonException catch (e) {
           final preview = e.details?['dry_run_preview_cmd']?.toString();
@@ -306,28 +378,34 @@ class BandController extends ChangeNotifier {
       }
 
       final stock = await _ensureStockSnapshotSaved(snap);
-      final diff = pendingDiffCounts;
       final updated = await _backend.setBands(
-        slot: _selectedSlot,
+        slot: targetSlot,
         selection: selection,
         persistent: false,
         dryRun: false,
         stockSnapshotVerified: stock.selection.isNotEmpty,
       );
+      if (updated.slot != targetSlot) {
+        throw DaemonException(
+          code: 'protocol_error',
+          message:
+              'Modem returned slot ${updated.slot} after write to slot $targetSlot.',
+        );
+      }
       _snapshot = updated;
       _staged = updated.toEnabledSets();
-      _liveChannels = await _backend.liveRf(_selectedSlot);
+      _liveChannels = await _backend.liveRf(targetSlot);
 
       _logs.info(
         'controller',
-        'Applied band changes on SIM ${_selectedSlot + 1} (+${diff.added} / -${diff.removed})',
+        'Applied band changes on SIM ${targetSlot + 1} (+${diff.added} / -${diff.removed})',
       );
       _logs.debug('controller', 'Applied band payload', {
-        'slot': _selectedSlot.toString(),
+        'slot': targetSlot.toString(),
         'selection': selection.toString(),
       });
       _lastNotice =
-          'Applied (+${diff.added} / -${diff.removed}) on SIM ${_selectedSlot + 1}.';
+          'Applied (+${diff.added} / -${diff.removed}) on SIM ${targetSlot + 1}.';
       return true;
     } on DaemonException catch (e) {
       _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
@@ -344,16 +422,22 @@ class BandController extends ChangeNotifier {
   }
 
   Future<bool> resetToStock() async {
+    if (_busy) return false;
     final snap = _snapshot;
-    if (snap == null) return false;
+    if (snap == null || snap.slot != _selectedSlot) return false;
     if (_readOnlyMode) {
       _lastNotice = 'Unlock Read-Only mode first to restore stock bands.';
       notifyListeners();
       return false;
     }
+    final targetSlot = snap.slot;
+    final validStock =
+        _stockSnapshot != null && _isValidStockSnapshot(_stockSnapshot!, snap)
+        ? _stockSnapshot
+        : null;
 
     final targetSelection =
-        _stockSnapshot?.selection ??
+        validStock?.selection ??
         {
           for (final fam in snap.families)
             if (fam.bands.any((b) => b.supported))
@@ -370,16 +454,23 @@ class BandController extends ChangeNotifier {
 
     try {
       final restored = await _backend.resetStock(
-        slot: _selectedSlot,
+        slot: targetSlot,
         snapshot: targetSelection,
         persistent: false,
         dryRun: false,
       );
+      if (restored.slot != targetSlot) {
+        throw DaemonException(
+          code: 'protocol_error',
+          message:
+              'Modem returned slot ${restored.slot} after reset on slot $targetSlot.',
+        );
+      }
       _snapshot = restored;
       _staged = restored.toEnabledSets();
-      _liveChannels = await _backend.liveRf(_selectedSlot);
-      _logs.info('controller', 'Restored stock bands on SIM ${_selectedSlot + 1}');
-      _lastNotice = 'Restored stock bands on SIM ${_selectedSlot + 1}.';
+      _liveChannels = await _backend.liveRf(targetSlot);
+      _logs.info('controller', 'Restored stock bands on SIM ${targetSlot + 1}');
+      _lastNotice = 'Restored stock bands on SIM ${targetSlot + 1}.';
       return true;
     } on DaemonException catch (e) {
       _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
@@ -447,13 +538,37 @@ class BandController extends ChangeNotifier {
   }
 
   Future<StockSnapshot> _ensureStockSnapshotSaved(BandsSnapshot snap) async {
-    final existing = await _snapshots.load(_selectedSlot);
-    if (existing != null && existing.selection.isNotEmpty) {
+    if (_isMockBackend(snap.backend)) {
+      final existing = _mockStockSnapshots[snap.slot];
+      if (existing != null && _isValidStockSnapshot(existing, snap)) {
+        _stockSnapshot = existing;
+        return existing;
+      }
+      final created = StockSnapshot(
+        slot: snap.slot,
+        backend: snap.backend,
+        capturedAt: DateTime.now().toUtc(),
+        selection: snap.toSelectionMap(),
+        rawRestoreCmd: snap.rawRestoreCmd,
+      );
+      if (created.selection.isEmpty) {
+        throw const DaemonException(
+          code: 'stock_snapshot_required',
+          message: 'Verified stock snapshot cannot be empty.',
+        );
+      }
+      _mockStockSnapshots[snap.slot] = created;
+      _stockSnapshot = created;
+      return created;
+    }
+
+    final existing = await _snapshots.load(snap.slot, backend: snap.backend);
+    if (existing != null && _isValidStockSnapshot(existing, snap)) {
       _stockSnapshot = existing;
       return existing;
     }
     final created = StockSnapshot(
-      slot: _selectedSlot,
+      slot: snap.slot,
       backend: snap.backend,
       capturedAt: DateTime.now().toUtc(),
       selection: snap.toSelectionMap(),
@@ -463,7 +578,7 @@ class BandController extends ChangeNotifier {
     _stockSnapshot = verified;
     _logs.info(
       'snapshot',
-      'Captured verified stock snapshot for SIM ${_selectedSlot + 1}'
+      'Captured verified stock snapshot for SIM ${snap.slot + 1}'
           '${verified.rawRestoreCmd != null ? " | Restore cmd: ${verified.rawRestoreCmd}" : ""}',
     );
     return verified;

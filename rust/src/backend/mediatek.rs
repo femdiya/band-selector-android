@@ -477,9 +477,15 @@ impl<'a, T: AtTransport + ?Sized> Drop for RadioRestoreGuard<'a, T> {
     }
 }
 
+#[cfg(test)]
+type TransportOpener = Box<dyn FnMut(u8) -> Result<Box<dyn AtTransport>, BackendError> + Send>;
+
 pub struct MediaTekBackend {
     props: BTreeMap<String, String>,
     transport: Option<Box<dyn AtTransport>>,
+    transport_slot: Option<u8>,
+    #[cfg(test)]
+    transport_opener: Option<TransportOpener>,
     use_legacy_epbse: bool,
 }
 
@@ -488,6 +494,9 @@ impl MediaTekBackend {
         Self {
             props,
             transport: None,
+            transport_slot: None,
+            #[cfg(test)]
+            transport_opener: None,
             use_legacy_epbse: false,
         }
     }
@@ -500,14 +509,38 @@ impl MediaTekBackend {
         Self {
             props,
             transport: Some(transport),
+            transport_slot: Some(0),
+            transport_opener: None,
             use_legacy_epbse: false,
         }
     }
 
+    #[cfg(test)]
+    pub fn with_transport_opener(props: BTreeMap<String, String>, opener: TransportOpener) -> Self {
+        Self {
+            props,
+            transport: None,
+            transport_slot: None,
+            transport_opener: Some(opener),
+            use_legacy_epbse: false,
+        }
+    }
+
+    fn open_transport_for_slot(&mut self, slot: u8) -> Result<Box<dyn AtTransport>, BackendError> {
+        #[cfg(test)]
+        if let Some(opener) = self.transport_opener.as_mut() {
+            return opener(slot);
+        }
+        open_mediatek_transport(slot, &self.props)
+    }
+
     fn ensure_transport(&mut self, slot: u8) -> Result<&mut dyn AtTransport, BackendError> {
-        if self.transport.is_none() {
-            let opened = open_mediatek_transport(slot, &self.props)?;
+        if self.transport_slot != Some(slot) || self.transport.is_none() {
+            self.transport = None;
+            self.transport_slot = None;
+            let opened = self.open_transport_for_slot(slot)?;
             self.transport = Some(opened);
+            self.transport_slot = Some(slot);
         }
         Ok(self.transport.as_deref_mut().expect("transport just set"))
     }
@@ -699,6 +732,51 @@ fn selections_match(expected: &BandSelection, snapshot: &BandsSnapshot) -> bool 
     verify_roundtrip(expected, &actual).is_ok()
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SlotChannelPlan {
+    sockets: Vec<&'static str>,
+    ptty: Option<&'static str>,
+    allow_ttyc_scan: bool,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn plan_mediatek_slot_channels(slot: u8, props: &BTreeMap<String, String>) -> SlotChannelPlan {
+    let atci_sim = props
+        .get("persist.vendor.service.atci.sim")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    match slot {
+        0 => {
+            let mut sockets = Vec::new();
+            if atci_sim.is_none() || atci_sim == Some("0") {
+                sockets.push("/dev/socket/rild-atci");
+            }
+            SlotChannelPlan {
+                sockets,
+                ptty: Some("/dev/radio/pttycmd1"),
+                allow_ttyc_scan: true,
+            }
+        }
+        1 => {
+            let mut sockets = vec!["/dev/socket/rild-atci2"];
+            if atci_sim == Some("1") {
+                sockets.push("/dev/socket/rild-atci");
+            }
+            SlotChannelPlan {
+                sockets,
+                ptty: Some("/dev/radio/ptty2cmd1"),
+                allow_ttyc_scan: false,
+            }
+        }
+        _ => SlotChannelPlan {
+            sockets: Vec::new(),
+            ptty: None,
+            allow_ttyc_scan: false,
+        },
+    }
+}
+
 #[cfg(unix)]
 fn open_mediatek_transport(
     slot: u8,
@@ -719,48 +797,49 @@ fn open_mediatek_transport(
         );
     }
 
+    let plan = plan_mediatek_slot_channels(slot, props);
     let mut errors = Vec::new();
-    let rild_atci = "/dev/socket/rild-atci";
-    match UnixStream::connect(rild_atci) {
-        Ok(stream) => {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-            return Ok(Box::new(UnixAtTransport::Socket {
-                path: rild_atci.to_string(),
-                stream,
-            }));
-        }
-        Err(e) => {
-            errors.push(format!("{rild_atci}: {e}"));
-        }
-    }
-
-    let ptty = if slot == 1 && std::path::Path::new("/dev/radio/ptty2cmd1").exists() {
-        "/dev/radio/ptty2cmd1"
-    } else {
-        "/dev/radio/pttycmd1"
-    };
-    match open_serial_at(ptty) {
-        Ok(t) => return Ok(t),
-        Err(e) => errors.push(format!("{ptty}: {}", e.message)),
-    }
-
-    let busy_ttys = find_mtkfusionrild_tty_fds();
-    if let Ok(entries) = std::fs::read_dir("/dev") {
-        let mut candidates: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with("ttyC"))
-            .map(|n| format!("/dev/{n}"))
-            .collect();
-        candidates.sort();
-        for cand in candidates {
-            if busy_ttys.contains(&cand) {
-                continue;
+    for sock_path in plan.sockets {
+        match UnixStream::connect(sock_path) {
+            Ok(stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                return Ok(Box::new(UnixAtTransport::Socket {
+                    path: sock_path.to_string(),
+                    stream,
+                }));
             }
-            match open_serial_at(&cand) {
-                Ok(t) => return Ok(t),
-                Err(e) => errors.push(format!("{cand}: {}", e.message)),
+            Err(e) => {
+                errors.push(format!("{sock_path}: {e}"));
+            }
+        }
+    }
+
+    if let Some(ptty) = plan.ptty {
+        match open_serial_at(ptty) {
+            Ok(t) => return Ok(t),
+            Err(e) => errors.push(format!("{ptty}: {}", e.message)),
+        }
+    }
+
+    if plan.allow_ttyc_scan {
+        let busy_ttys = find_mtkfusionrild_tty_fds();
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            let mut candidates: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| n.starts_with("ttyC"))
+                .map(|n| format!("/dev/{n}"))
+                .collect();
+            candidates.sort();
+            for cand in candidates {
+                if busy_ttys.contains(&cand) {
+                    continue;
+                }
+                match open_serial_at(&cand) {
+                    Ok(t) => return Ok(t),
+                    Err(e) => errors.push(format!("{cand}: {}", e.message)),
+                }
             }
         }
     }
@@ -773,6 +852,7 @@ fn open_mediatek_transport(
         "App will route AT commands via IMtkRadioExModem::sendAtciRequest over libsu RootService.",
     )
     .with_details(serde_json::json!({
+        "slot": slot,
         "selinux_context": read_selinux_context(),
         "probe_errors": errors,
     })))
@@ -825,9 +905,12 @@ fn find_mtkfusionrild_tty_fds() -> BTreeSet<String> {
 #[cfg(unix)]
 fn open_serial_at(path: &str) -> Result<Box<dyn AtTransport>, BackendError> {
     use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let file = OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .map_err(|e| classify_io_error(path, &e))?;
     Ok(Box::new(UnixAtTransport::File {
@@ -857,55 +940,169 @@ impl AtTransport for UnixAtTransport {
     }
 
     fn send_at(&mut self, cmd: &str) -> Result<Vec<String>, BackendError> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::time::{Duration, Instant};
 
         let payload = format!("{cmd}\r");
         let path = self.transport_name().to_string();
+        let deadline = Instant::now() + Duration::from_secs(3);
         match self {
             Self::Socket { stream, .. } => {
                 stream
                     .write_all(payload.as_bytes())
                     .map_err(|e| classify_io_error(&path, &e))?;
                 stream.flush().map_err(|e| classify_io_error(&path, &e))?;
-                read_at_response(stream, cmd)
+                read_at_response(stream, cmd, deadline)
             }
             Self::File { file, .. } => {
-                file.write_all(payload.as_bytes())
-                    .map_err(|e| classify_io_error(&path, &e))?;
-                file.flush().map_err(|e| classify_io_error(&path, &e))?;
-                let start = Instant::now();
-                let mut acc = String::new();
-                let mut buf = [0u8; 1024];
-                while start.elapsed() < Duration::from_secs(3) {
-                    match file.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                            if at_response_complete(&acc) {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        Err(e) => return Err(classify_io_error(&path, &e)),
-                    }
-                }
-                finalize_at_lines(&acc, cmd)
+                write_all_fd_with_deadline(file, &path, cmd, payload.as_bytes(), deadline)?;
+                read_at_fd_with_deadline(file, &path, cmd, deadline)
             }
         }
     }
 }
 
 #[cfg(unix)]
-fn read_at_response(
-    stream: &mut impl std::io::Read,
+fn poll_at_fd(
+    fd: libc::c_int,
+    events: libc::c_short,
+    deadline: std::time::Instant,
+    path: &str,
+) -> Result<Option<libc::c_short>, BackendError> {
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let rem_ms = deadline.duration_since(now).as_millis();
+        let timeout_ms = rem_ms.clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: pfd points to a valid single pollfd entry.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(classify_io_error(path, &err));
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(pfd.revents));
+    }
+}
+
+#[cfg(unix)]
+fn write_all_fd_with_deadline(
+    file: &mut std::fs::File,
+    path: &str,
     cmd: &str,
+    data: &[u8],
+    deadline: std::time::Instant,
+) -> Result<(), BackendError> {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+
+    let fd = file.as_raw_fd();
+    let mut written = 0usize;
+    while written < data.len() {
+        match file.write(&data[written..]) {
+            Ok(0) => {
+                return Err(BackendError::new(
+                    ErrorCode::TransportError,
+                    format!("Zero-byte AT write on {path} for '{cmd}'"),
+                ));
+            }
+            Ok(n) => {
+                written += n;
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                let Some(revents) = poll_at_fd(fd, libc::POLLOUT, deadline, path)? else {
+                    return Err(BackendError::new(
+                        ErrorCode::TransportError,
+                        format!("Timed out writing AT command '{cmd}' to {path}"),
+                    ));
+                };
+                if (revents & libc::POLLOUT) == 0
+                    && (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                {
+                    return Err(BackendError::new(
+                        ErrorCode::TransportError,
+                        format!("AT device error/hangup writing '{cmd}' to {path}"),
+                    ));
+                }
+            }
+            Err(e) => return Err(classify_io_error(path, &e)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_at_fd_with_deadline(
+    file: &mut std::fs::File,
+    path: &str,
+    cmd: &str,
+    deadline: std::time::Instant,
 ) -> Result<Vec<String>, BackendError> {
+    use std::io::Read;
+    use std::os::unix::io::AsRawFd;
+
+    let fd = file.as_raw_fd();
     let mut acc = String::new();
     let mut buf = [0u8; 1024];
     loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if at_response_complete(&acc) {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                let Some(revents) = poll_at_fd(fd, libc::POLLIN, deadline, path)? else {
+                    break;
+                };
+                if (revents & libc::POLLIN) == 0
+                    && (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                {
+                    break;
+                }
+            }
+            Err(e) => return Err(classify_io_error(path, &e)),
+        }
+    }
+    finalize_at_lines(&acc, cmd)
+}
+
+#[cfg(unix)]
+fn read_at_response(
+    stream: &mut std::os::unix::net::UnixStream,
+    cmd: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>, BackendError> {
+    use std::io::Read;
+
+    let mut acc = String::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.duration_since(now)));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -1065,5 +1262,90 @@ mod tests {
             .set_bands(0, &sel, false, false, true, false)
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::ModemRejected);
+    }
+
+    #[test]
+    fn slot_channel_plan_isolates_sim2_from_sim1_channels() {
+        let empty = BTreeMap::new();
+        let p0 = plan_mediatek_slot_channels(0, &empty);
+        assert_eq!(p0.sockets, vec!["/dev/socket/rild-atci"]);
+        assert_eq!(p0.ptty, Some("/dev/radio/pttycmd1"));
+        assert!(p0.allow_ttyc_scan);
+
+        let p1 = plan_mediatek_slot_channels(1, &empty);
+        assert_eq!(p1.sockets, vec!["/dev/socket/rild-atci2"]);
+        assert_eq!(p1.ptty, Some("/dev/radio/ptty2cmd1"));
+        assert!(!p1.allow_ttyc_scan);
+
+        let mut sim0_prop = BTreeMap::new();
+        sim0_prop.insert("persist.vendor.service.atci.sim".into(), "0".into());
+        let p1_with_sim0 = plan_mediatek_slot_channels(1, &sim0_prop);
+        assert!(!p1_with_sim0.sockets.contains(&"/dev/socket/rild-atci"));
+
+        let mut sim1_prop = BTreeMap::new();
+        sim1_prop.insert("persist.vendor.service.atci.sim".into(), "1".into());
+        let p0_with_sim1 = plan_mediatek_slot_channels(0, &sim1_prop);
+        assert!(!p0_with_sim1.sockets.contains(&"/dev/socket/rild-atci"));
+        let p1_with_sim1 = plan_mediatek_slot_channels(1, &sim1_prop);
+        assert!(p1_with_sim1.sockets.contains(&"/dev/socket/rild-atci"));
+
+        let p2 = plan_mediatek_slot_channels(2, &empty);
+        assert!(p2.sockets.is_empty());
+        assert_eq!(p2.ptty, None);
+        assert!(!p2.allow_ttyc_scan);
+    }
+
+    #[test]
+    fn backend_reopens_transport_when_switching_slots() {
+        use std::sync::{Arc, Mutex};
+
+        let opened_slots = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let opened_clone = Arc::clone(&opened_slots);
+        let mut backend = MediaTekBackend::with_transport_opener(
+            BTreeMap::new(),
+            Box::new(move |slot| {
+                opened_clone.lock().unwrap().push(slot);
+                let lte_hex = if slot == 0 { "00000005" } else { "00000040" };
+                let epbseh =
+                    format!("+EPBSEH: \"0000009A\",\"00000093\",\"{lte_hex}\",\"00000000\"");
+                Ok(Box::new(FakeAt::new(vec![
+                    Ok(vec![epbseh.clone(), "OK".to_string()]),
+                    Ok(vec![epbseh, "OK".to_string()]),
+                ])))
+            }),
+        );
+
+        let s0 = backend.get_bands(0).expect("slot 0");
+        assert_eq!(s0.slot, 0);
+        let s1 = backend.get_bands(1).expect("slot 1");
+        assert_eq!(s1.slot, 1);
+        let s0_again = backend.get_bands(0).expect("slot 0 again");
+        assert_eq!(s0_again.slot, 0);
+        assert_eq!(*opened_slots.lock().unwrap(), vec![0, 1, 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_serial_read_times_out_cleanly_on_silent_pipe() {
+        use std::os::unix::io::FromRawFd;
+        use std::time::{Duration, Instant};
+
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: fds is a 2-element c_int array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: setting O_NONBLOCK on valid pipe read fd.
+        unsafe {
+            let flags = libc::fcntl(fds[0], libc::F_GETFL);
+            libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        // SAFETY: fds[0] and fds[1] are valid open pipe fds owned by these Files.
+        let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let _writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let err = read_at_fd_with_deadline(&mut reader, "/dev/test_pipe", "AT+CFUN=4", deadline)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TransportError);
+        assert!(err.message.contains("Timed out"));
     }
 }

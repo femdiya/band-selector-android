@@ -36,6 +36,7 @@ class BandsScreen extends StatelessWidget {
                         icon: const Icon(Icons.refresh),
                       ),
                       PopupMenuButton<String>(
+                        enabled: !controller.busy,
                         onSelected: (action) =>
                             _handleMenuAction(context, action),
                         itemBuilder: (_) => const [
@@ -105,10 +106,13 @@ class BandsScreen extends StatelessWidget {
                           if (snap != null) ...[
                             const SizedBox(height: 8),
                             _ReadOnlyCard(controller: controller),
+                          ],
+                          if (controller.probe != null) ...[
                             const SizedBox(height: 8),
                             _DualSimSelector(controller: controller),
-                            _LiveRfBanner(channels: controller.liveChannels),
                           ],
+                          if (snap != null)
+                            _LiveRfBanner(channels: controller.liveChannels),
                         ],
                       ),
                     ),
@@ -317,7 +321,9 @@ class _ReadOnlyCard extends StatelessWidget {
               : 'Write access UNLOCKED — Apply writes directly to modem',
         ),
         value: controller.readOnlyMode,
-        onChanged: (nextReadOnly) async {
+        onChanged: controller.busy
+            ? null
+            : (nextReadOnly) async {
           if (!nextReadOnly) {
             final confirm = await showDialog<bool>(
               context: context,
@@ -376,11 +382,13 @@ class _DualSimSelector extends StatelessWidget {
           ButtonSegment(value: 1, label: Text(sim2Label)),
         ],
         selected: {controller.selectedSlot},
-        onSelectionChanged: (sel) {
-          if (sel.isNotEmpty) {
-            controller.selectSlot(sel.first);
-          }
-        },
+        onSelectionChanged: controller.busy
+            ? null
+            : (sel) {
+                if (sel.isNotEmpty) {
+                  controller.selectSlot(sel.first);
+                }
+              },
       ),
     );
   }
@@ -455,12 +463,16 @@ class _RatFamilyCard extends StatelessWidget {
             child: Row(
               children: [
                 TextButton(
-                  onPressed: () => controller.selectAllForFamily(family.rat),
+                  onPressed: controller.busy
+                      ? null
+                      : () => controller.selectAllForFamily(family.rat),
                   child: const Text('Select All'),
                 ),
                 const SizedBox(width: 8),
                 TextButton(
-                  onPressed: () => controller.deselectAllForFamily(family.rat),
+                  onPressed: controller.busy
+                      ? null
+                      : () => controller.deselectAllForFamily(family.rat),
                   child: const Text('Deselect All'),
                 ),
               ],
@@ -488,8 +500,9 @@ class _RatFamilyCard extends StatelessWidget {
               ),
               subtitle: Text(band.name),
               value: controller.isBandEnabled(family.rat, band.key),
-              onChanged: (v) =>
-                  controller.toggleBand(family.rat, band.key, v),
+              onChanged: controller.busy
+                  ? null
+                  : (v) => controller.toggleBand(family.rat, band.key, v),
             ),
         ],
       ),

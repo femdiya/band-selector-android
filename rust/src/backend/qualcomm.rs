@@ -74,6 +74,7 @@ pub type QmiTlv = (u8, Vec<u8>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedQmiSdu {
+    pub ctrl_flags: u8,
     pub txn_id: u16,
     pub msg_id: u16,
     pub tlvs: Vec<QmiTlv>,
@@ -115,6 +116,7 @@ pub fn decode_qmi_sdu(bytes: &[u8]) -> Result<DecodedQmiSdu, BackendError> {
             format!("Truncated QMI SDU ({} bytes)", bytes.len()),
         ));
     }
+    let ctrl_flags = bytes[0];
     let txn_id = u16::from_le_bytes([bytes[1], bytes[2]]);
     let msg_id = u16::from_le_bytes([bytes[3], bytes[4]]);
     let msg_len = u16::from_le_bytes([bytes[5], bytes[6]]) as usize;
@@ -156,6 +158,7 @@ pub fn decode_qmi_sdu(bytes: &[u8]) -> Result<DecodedQmiSdu, BackendError> {
     }
 
     Ok(DecodedQmiSdu {
+        ctrl_flags,
         txn_id,
         msg_id,
         tlvs,
@@ -202,43 +205,62 @@ pub fn decode_dms_capabilities(tlvs: &[(u8, Vec<u8>)]) -> Result<BandSelection, 
 
 pub fn decode_nas_sys_sel_pref(tlvs: &[(u8, Vec<u8>)]) -> BandSelection {
     let mut sel = BandSelection::new();
+    let mut mode_pref: Option<u16> = None;
     let mut nr_mode: Option<u8> = None;
     for (tag, val) in tlvs {
-        if *tag == 0x2B && !val.is_empty() {
-            nr_mode = Some(val[0]);
+        match *tag {
+            0x11 if val.len() >= 2 => {
+                mode_pref = Some(u16::from_le_bytes([val[0], val[1]]));
+            }
+            0x2B if !val.is_empty() => {
+                nr_mode = Some(val[0]);
+            }
+            _ => {}
         }
     }
+    let allows = |mask: u16| mode_pref.is_none_or(|m| (m & mask) != 0);
+    let allow_nr_sa = allows(MODE_NR5G) && nr_mode.is_none_or(|m| (m & 0x01) == 0);
+    let allow_nr_nsa = allows(MODE_NR5G) && nr_mode.is_none_or(|m| (m & 0x02) == 0);
     for (tag, val) in tlvs {
         match *tag {
             0x12 if val.len() >= 8 => {
                 let mask = u64::from_le_bytes(val[..8].try_into().expect("8 bytes"));
                 decode_gw_cdma_mask(mask, &mut sel);
+                if !allows(MODE_GSM) {
+                    sel.remove("gsm");
+                }
+                if !allows(MODE_UMTS) {
+                    sel.remove("umts");
+                }
+                if !allows(MODE_CDMA_1X | MODE_CDMA_EVDO) {
+                    sel.remove("cdma");
+                }
             }
-            0x15 if val.len() >= 8 => {
+            0x15 if val.len() >= 8 && allows(MODE_LTE) => {
                 let mask = u64::from_le_bytes(val[..8].try_into().expect("8 bytes"));
                 let mut lte = decode_u64_band_words(&[mask], "b");
                 merge_keys(&mut sel, "lte", &mut lte);
             }
-            0x19 if val.len() >= 8 => {
+            0x19 if val.len() >= 8 && allows(MODE_TDSCDMA) => {
                 let mask = u64::from_le_bytes(val[..8].try_into().expect("8 bytes"));
                 let tds = decode_tdscdma_mask(mask);
                 if !tds.is_empty() {
                     sel.insert("tdscdma".into(), tds);
                 }
             }
-            0x24 if val.len() >= 32 => {
+            0x24 if val.len() >= 32 && allows(MODE_LTE) => {
                 let words = read_u64_words(val, 4);
                 let mut ext = decode_u64_band_words(&words, "b");
                 merge_keys(&mut sel, "lte", &mut ext);
             }
-            0x2C if val.len() >= 64 && nr_mode != Some(1) => {
+            0x2C if val.len() >= 64 && allow_nr_sa => {
                 let words = read_u64_words(val, 8);
                 let nr_sa = decode_u64_band_words(&words, "n");
                 if !nr_sa.is_empty() {
                     sel.insert("nr_sa".into(), nr_sa);
                 }
             }
-            0x2D if val.len() >= 64 && nr_mode != Some(2) => {
+            0x2D if val.len() >= 64 && allow_nr_nsa => {
                 let words = read_u64_words(val, 8);
                 let nr_nsa = decode_u64_band_words(&words, "n");
                 if !nr_nsa.is_empty() {
@@ -595,8 +617,16 @@ impl QualcommBackend {
 
     fn bind_slot(&mut self, slot: u8) -> Result<(), BackendError> {
         let t = self.ensure_transport()?;
-        let _ = t.transact(QMI_SVC_NAS, QMI_NAS_BIND_SUB, &[(0x01, vec![slot])]);
-        let _ = t.transact(QMI_SVC_DMS, QMI_DMS_BIND_SUB, &[(0x01, vec![slot])]);
+        t.transact(QMI_SVC_NAS, QMI_NAS_BIND_SUB, &[(0x01, vec![slot])])
+            .map_err(|mut e| {
+                e.message = format!("Failed binding QMI NAS to slot {slot}: {}", e.message);
+                e
+            })?;
+        t.transact(QMI_SVC_DMS, QMI_DMS_BIND_SUB, &[(0x01, vec![slot])])
+            .map_err(|mut e| {
+                e.message = format!("Failed binding QMI DMS to slot {slot}: {}", e.message);
+                e
+            })?;
         Ok(())
     }
 
@@ -738,6 +768,110 @@ impl ModemBackend for QualcommBackend {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+const AF_QIPCRTR_U16: u16 = 42;
+#[cfg_attr(not(unix), allow(dead_code))]
+const QRTR_TYPE_NEW_SERVER: u32 = 4;
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn qrtr_sender_matches(
+    family: u16,
+    node: u32,
+    port: u32,
+    expected_node: u32,
+    expected_port: u32,
+) -> bool {
+    family == AF_QIPCRTR_U16 && node == expected_node && port == expected_port
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn qmi_response_matches_header(bytes: &[u8], expected_txn: u16, expected_msg: u16) -> bool {
+    if bytes.len() < 7 {
+        return false;
+    }
+    if (bytes[0] & 0x06) != 0x02 {
+        return false;
+    }
+    let txn_id = u16::from_le_bytes([bytes[1], bytes[2]]);
+    let msg_id = u16::from_le_bytes([bytes[3], bytes[4]]);
+    txn_id == expected_txn && msg_id == expected_msg
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_qrtr_new_server(bytes: &[u8], expected_svc: u32) -> Option<Option<(u32, u32)>> {
+    if bytes.len() < 20 {
+        return None;
+    }
+    let cmd = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if cmd != QRTR_TYPE_NEW_SERVER {
+        return None;
+    }
+    let service = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let node = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let port = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    if service == 0 && node == 0 && port == 0 {
+        return Some(None);
+    }
+    if service != expected_svc {
+        return None;
+    }
+    if node == 0 && port == 0 {
+        return Some(None);
+    }
+    Some(Some((node, port)))
+}
+
+#[cfg(unix)]
+fn poll_qrtr_readable(
+    fd: libc::c_int,
+    deadline: std::time::Instant,
+    context: &str,
+) -> Result<(), BackendError> {
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(BackendError::new(
+                ErrorCode::TransportError,
+                format!("Timed out waiting for QRTR response on {context}"),
+            ));
+        }
+        let rem_ms = deadline.duration_since(now).as_millis();
+        let timeout_ms = rem_ms.clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd points to a valid single pollfd entry.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(crate::safety::classify_io_error(context, &err));
+        }
+        if rc == 0 {
+            return Err(BackendError::new(
+                ErrorCode::TransportError,
+                format!("Timed out waiting for QRTR response on {context}"),
+            ));
+        }
+        if (pfd.revents & libc::POLLIN) != 0 {
+            return Ok(());
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Err(BackendError::new(
+                ErrorCode::TransportError,
+                format!(
+                    "QRTR socket error/hangup on {context} (revents=0x{:x})",
+                    pfd.revents
+                ),
+            ));
+        }
+    }
+}
+
 #[cfg(unix)]
 fn open_qrtr_transport() -> Result<Box<dyn QmiTransport>, BackendError> {
     Ok(Box::new(QrtrSocketTransport::open()?))
@@ -760,6 +894,7 @@ struct QrtrSocketTransport {
 
 #[cfg(unix)]
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SockaddrQrtr {
     sq_family: u16,
     sq_node: u32,
@@ -769,7 +904,7 @@ struct SockaddrQrtr {
 #[cfg(unix)]
 impl QrtrSocketTransport {
     fn open() -> Result<Self, BackendError> {
-        const AF_QIPCRTR: libc::c_int = 42;
+        const AF_QIPCRTR: libc::c_int = AF_QIPCRTR_U16 as libc::c_int;
         const QRTR_PORT_CTRL: u32 = 0xfffffffe;
         const QRTR_TYPE_NEW_LOOKUP: u32 = 10;
 
@@ -801,13 +936,34 @@ impl QrtrSocketTransport {
             services: BTreeMap::new(),
         };
 
+        let mut local_addr = SockaddrQrtr {
+            sq_family: 0,
+            sq_node: 0,
+            sq_port: 0,
+        };
+        let mut local_len = std::mem::size_of::<SockaddrQrtr>() as libc::socklen_t;
+        // SAFETY: local_addr is valid stack storage with matching local_len.
+        if unsafe {
+            libc::getsockname(
+                fd,
+                (&mut local_addr as *mut SockaddrQrtr).cast(),
+                &mut local_len,
+            )
+        } < 0
+            || (local_len as usize) < std::mem::size_of::<SockaddrQrtr>()
+        {
+            let err = std::io::Error::last_os_error();
+            return Err(crate::safety::classify_io_error("AF_QIPCRTR", &err));
+        }
+        let local_node = local_addr.sq_node;
+
         for svc in [QMI_SVC_DMS, QMI_SVC_NAS] {
             let mut pkt = [0u8; 20];
             pkt[0..4].copy_from_slice(&QRTR_TYPE_NEW_LOOKUP.to_le_bytes());
             pkt[4..8].copy_from_slice(&svc.to_le_bytes());
             let ctrl = SockaddrQrtr {
-                sq_family: AF_QIPCRTR as u16,
-                sq_node: 0,
+                sq_family: AF_QIPCRTR_U16,
+                sq_node: local_node,
                 sq_port: QRTR_PORT_CTRL,
             };
             // SAFETY: ctrl points to a 12-byte SockaddrQrtr struct and pkt has 20 bytes.
@@ -825,28 +981,54 @@ impl QrtrSocketTransport {
                 let err = std::io::Error::last_os_error();
                 return Err(crate::safety::classify_io_error("QRTR_PORT_CTRL", &err));
             }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut buf = [0u8; 64];
             loop {
-                // SAFETY: buf is valid stack buffer of 64 bytes.
+                if poll_qrtr_readable(fd, deadline, "QRTR_PORT_CTRL").is_err() {
+                    break;
+                }
+                let mut src = SockaddrQrtr {
+                    sq_family: 0,
+                    sq_node: 0,
+                    sq_port: 0,
+                };
+                let mut src_len = std::mem::size_of::<SockaddrQrtr>() as libc::socklen_t;
+                // SAFETY: buf and src are valid stack allocations matching their lengths.
                 let n = unsafe {
                     libc::recvfrom(
                         fd,
                         buf.as_mut_ptr().cast(),
                         buf.len(),
                         0,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
+                        (&mut src as *mut SockaddrQrtr).cast(),
+                        &mut src_len,
                     )
                 };
-                if n < 20 {
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     break;
                 }
-                let node = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-                let port = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-                if node == 0 && port == 0 {
-                    break;
+                if (src_len as usize) < std::mem::size_of::<SockaddrQrtr>()
+                    || !qrtr_sender_matches(
+                        src.sq_family,
+                        src.sq_node,
+                        src.sq_port,
+                        local_node,
+                        QRTR_PORT_CTRL,
+                    )
+                {
+                    continue;
                 }
-                transport.services.insert(svc, (node, port));
+                match parse_qrtr_new_server(&buf[..n as usize], svc) {
+                    Some(Some((node, port))) => {
+                        transport.services.insert(svc, (node, port));
+                    }
+                    Some(None) => break,
+                    None => continue,
+                }
             }
         }
 
@@ -912,27 +1094,45 @@ impl QmiTransport for QrtrSocketTransport {
             return Err(crate::safety::classify_io_error("AF_QIPCRTR", &err));
         }
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut buf = [0u8; 4096];
         loop {
-            // SAFETY: buf is valid mutable stack buffer of 4096 bytes.
+            poll_qrtr_readable(self.fd, deadline, "AF_QIPCRTR")?;
+            let mut src = SockaddrQrtr {
+                sq_family: 0,
+                sq_node: 0,
+                sq_port: 0,
+            };
+            let mut src_len = std::mem::size_of::<SockaddrQrtr>() as libc::socklen_t;
+            // SAFETY: buf and src are valid stack allocations matching their lengths.
             let n = unsafe {
                 libc::recvfrom(
                     self.fd,
                     buf.as_mut_ptr().cast(),
                     buf.len(),
                     0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
+                    (&mut src as *mut SockaddrQrtr).cast(),
+                    &mut src_len,
                 )
             };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return Err(crate::safety::classify_io_error("AF_QIPCRTR", &err));
             }
-            let decoded = decode_qmi_sdu(&buf[..n as usize])?;
-            if decoded.txn_id == txn && decoded.msg_id == msg_id {
-                return Ok(decoded.tlvs);
+            if (src_len as usize) < std::mem::size_of::<SockaddrQrtr>()
+                || !qrtr_sender_matches(src.sq_family, src.sq_node, src.sq_port, node, port)
+            {
+                continue;
             }
+            let packet = &buf[..n as usize];
+            if !qmi_response_matches_header(packet, txn, msg_id) {
+                continue;
+            }
+            let decoded = decode_qmi_sdu(packet)?;
+            return Ok(decoded.tlvs);
         }
     }
 }
@@ -1045,5 +1245,149 @@ mod tests {
         assert_eq!(snap.families.len(), 2);
         let rf = qcom.live_rf(0).expect("live rf");
         assert_eq!(rf.channels[0].band_key, "b3");
+    }
+
+    #[test]
+    fn decode_nas_respects_mode_pref_and_nr_mode_bitmask() {
+        // GW mask has GSM DCS1800 (bit 7), UMTS B1 (bit 22), CDMA BC0 (bit 0)
+        let gw_mask: u64 = (1u64 << 0) | (1u64 << 7) | (1u64 << 22);
+        let nr_words = write_u64_words(&[1u64, 0, 0, 0, 0, 0, 0, 0]);
+        let tlvs = vec![
+            (0x11, (MODE_UMTS | MODE_LTE).to_le_bytes().to_vec()),
+            (0x12, gw_mask.to_le_bytes().to_vec()),
+            (0x15, (1u64 << 2).to_le_bytes().to_vec()),
+            (0x19, 1u64.to_le_bytes().to_vec()),
+            (0x2B, vec![0x03]),
+            (0x2C, nr_words.clone()),
+            (0x2D, nr_words),
+        ];
+        let decoded = decode_nas_sys_sel_pref(&tlvs);
+        assert!(!decoded.contains_key("gsm"));
+        assert!(!decoded.contains_key("cdma"));
+        assert!(!decoded.contains_key("tdscdma"));
+        assert!(!decoded.contains_key("nr_sa"));
+        assert!(!decoded.contains_key("nr_nsa"));
+        assert_eq!(decoded.get("umts").unwrap(), &vec!["b1"]);
+        assert_eq!(decoded.get("lte").unwrap(), &vec!["b3"]);
+
+        // Without TLV 0x11, falls back to band masks while still honoring nr_mode == 0x03
+        let fallback_tlvs = vec![
+            (0x12, (1u64 << 7).to_le_bytes().to_vec()),
+            (0x15, (1u64 << 2).to_le_bytes().to_vec()),
+            (0x2B, vec![0x03]),
+            (0x2C, write_u64_words(&[1u64, 0, 0, 0, 0, 0, 0, 0])),
+            (0x2D, write_u64_words(&[1u64, 0, 0, 0, 0, 0, 0, 0])),
+        ];
+        let fallback = decode_nas_sys_sel_pref(&fallback_tlvs);
+        assert_eq!(fallback.get("gsm").unwrap(), &vec!["dcs_1800"]);
+        assert_eq!(fallback.get("lte").unwrap(), &vec!["b3"]);
+        assert!(!fallback.contains_key("nr_sa"));
+        assert!(!fallback.contains_key("nr_nsa"));
+    }
+
+    struct FailingBindQmi {
+        fail_svc: u32,
+    }
+
+    impl QmiTransport for FailingBindQmi {
+        fn transport_name(&self) -> &str {
+            "failing_bind_qrtr"
+        }
+
+        fn transact(
+            &mut self,
+            service_id: u32,
+            msg_id: u16,
+            _tlvs: &[QmiTlv],
+        ) -> Result<Vec<QmiTlv>, BackendError> {
+            if ((service_id == QMI_SVC_NAS && msg_id == QMI_NAS_BIND_SUB)
+                || (service_id == QMI_SVC_DMS && msg_id == QMI_DMS_BIND_SUB))
+                && service_id == self.fail_svc
+            {
+                return Err(BackendError::new(
+                    ErrorCode::ModemRejected,
+                    "QMI error 0x0047",
+                ));
+            }
+            Ok(vec![(0x02, vec![0, 0, 0, 0])])
+        }
+    }
+
+    #[test]
+    fn bind_slot_propagates_nas_and_dms_errors_including_slot_0() {
+        for fail_svc in [QMI_SVC_NAS, QMI_SVC_DMS] {
+            let mut qcom = QualcommBackend::with_transport(
+                BTreeMap::new(),
+                Box::new(FailingBindQmi { fail_svc }),
+            );
+            let err = qcom.get_bands(0).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ModemRejected);
+            assert!(err.message.contains("slot 0"));
+
+            let mut sel = BandSelection::new();
+            sel.insert("lte".into(), vec!["b3".into()]);
+            let write_err = qcom
+                .set_bands(0, &sel, false, false, true, false)
+                .unwrap_err();
+            assert_eq!(write_err.code, ErrorCode::ModemRejected);
+        }
+    }
+
+    #[test]
+    fn qrtr_validation_helpers_reject_spoofed_senders_and_non_response_sdus() {
+        assert!(qrtr_sender_matches(42, 1, 100, 1, 100));
+        assert!(!qrtr_sender_matches(2, 1, 100, 1, 100));
+        assert!(!qrtr_sender_matches(42, 2, 100, 1, 100));
+        assert!(!qrtr_sender_matches(42, 1, 101, 1, 100));
+
+        let mut resp = encode_qmi_sdu(7, QMI_NAS_GET_SYS_SEL_PREF, &[]);
+        resp[0] = 0x02; // QMI Response
+        assert!(qmi_response_matches_header(
+            &resp,
+            7,
+            QMI_NAS_GET_SYS_SEL_PREF
+        ));
+        assert!(!qmi_response_matches_header(
+            &resp,
+            8,
+            QMI_NAS_GET_SYS_SEL_PREF
+        ));
+        assert!(!qmi_response_matches_header(&resp, 7, QMI_DMS_GET_BAND_CAP));
+        assert!(!qmi_response_matches_header(
+            &resp[..6],
+            7,
+            QMI_NAS_GET_SYS_SEL_PREF
+        ));
+
+        resp[0] = 0x00; // Request
+        assert!(!qmi_response_matches_header(
+            &resp,
+            7,
+            QMI_NAS_GET_SYS_SEL_PREF
+        ));
+        resp[0] = 0x04; // Indication
+        assert!(!qmi_response_matches_header(
+            &resp,
+            7,
+            QMI_NAS_GET_SYS_SEL_PREF
+        ));
+
+        let mut pkt = [0u8; 20];
+        pkt[0..4].copy_from_slice(&4u32.to_le_bytes());
+        pkt[4..8].copy_from_slice(&QMI_SVC_NAS.to_le_bytes());
+        pkt[12..16].copy_from_slice(&1u32.to_le_bytes());
+        pkt[16..20].copy_from_slice(&500u32.to_le_bytes());
+        assert_eq!(
+            parse_qrtr_new_server(&pkt, QMI_SVC_NAS),
+            Some(Some((1, 500)))
+        );
+        assert_eq!(parse_qrtr_new_server(&pkt, QMI_SVC_DMS), None);
+
+        pkt[0..4].copy_from_slice(&5u32.to_le_bytes()); // DEL_SERVER
+        assert_eq!(parse_qrtr_new_server(&pkt, QMI_SVC_NAS), None);
+
+        let mut term = [0u8; 20];
+        term[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(parse_qrtr_new_server(&term, QMI_SVC_NAS), Some(None));
     }
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:band_selector/models/band_models.dart';
@@ -15,6 +16,13 @@ class FakeBandBackend implements BandBackendClient {
   final _events = StreamController<Map<dynamic, dynamic>>.broadcast();
   int setCalls = 0;
   int resetCalls = 0;
+  int? lastSetSlot;
+  List<SimSlotInfo> slots = const [];
+  Future<BandsSnapshot> Function(int slot)? customGetBands;
+  Future<BandsSnapshot> Function(
+    int slot,
+    Map<String, List<String>> selection,
+  )? customSetBands;
 
   Map<String, List<String>> enabled = {
     'lte': ['b1', 'b3', 'b7'],
@@ -59,6 +67,9 @@ class FakeBandBackend implements BandBackendClient {
 
   @override
   Future<BandsSnapshot> getBands(int slot) async {
+    if (customGetBands != null) {
+      return customGetBands!(slot);
+    }
     return BandsSnapshot(
       backend: nrSplit ? 'qualcomm_qmi' : 'mediatek_at',
       transport: 'fake',
@@ -107,6 +118,10 @@ class FakeBandBackend implements BandBackendClient {
       );
     }
     setCalls++;
+    lastSetSlot = slot;
+    if (customSetBands != null) {
+      return customSetBands!(slot, selection);
+    }
     enabled = Map.from(selection);
     return getBands(slot);
   }
@@ -132,7 +147,7 @@ class FakeBandBackend implements BandBackendClient {
   Future<Map<String, dynamic>> diagnostics() async => const {};
 
   @override
-  Future<List<SimSlotInfo>> getSimSlots() async => const [];
+  Future<List<SimSlotInfo>> getSimSlots() async => slots;
 
   @override
   Future<void> launchServiceMode(String component) async {}
@@ -223,5 +238,224 @@ void main() {
 
     ctrl.deselectAllForFamily('lte');
     expect(ctrl.validationError, contains('LTE anchor'));
+  });
+
+  test('isolates mock snapshots and rejects incompatible legacy snapshots', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_snap_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final backend = FakeBandBackend(nrSplit: false);
+    addTearDown(backend.dispose);
+    final store = StockSnapshotStore(dirProvider: () async => tmp);
+    final ctrl = BandController(backend: backend, logs: logs, snapshots: store);
+
+    // Demo mock must never write snapshot files to disk.
+    await ctrl.startMockMode('snapdragon');
+    final snapDir = Directory('${tmp.path}${Platform.pathSeparator}snapshots');
+    expect(
+      snapDir.existsSync() ? snapDir.listSync().whereType<File>() : const [],
+      isEmpty,
+    );
+
+    // Legacy mock snapshot on disk must be rejected when initializing real backend.
+    await snapDir.create(recursive: true);
+    final legacyFile = File(
+      '${snapDir.path}${Platform.pathSeparator}stock_snapshot_slot_0.json',
+    );
+    await legacyFile.writeAsString(
+      jsonEncode({
+        'slot': 0,
+        'backend': 'mock_snapdragon',
+        'captured_at': DateTime.now().toUtc().toIso8601String(),
+        'selection': {
+          'lte': ['b1'],
+        },
+      }),
+    );
+
+    await ctrl.initialize();
+    expect(ctrl.stockSnapshot?.backend, 'mediatek_at');
+    expect(ctrl.stockSnapshot?.selection['lte'], ['b1', 'b3', 'b7']);
+    expect(
+      File(
+        '${snapDir.path}${Platform.pathSeparator}stock_snapshot_mediatek_at_slot_0.json',
+      ).existsSync(),
+      isTrue,
+    );
+
+    // Legacy real snapshot with unsupported bands is rejected; valid real one is honored.
+    final tmp2 = Directory.systemTemp.createTempSync('band_ctrl_legacy_');
+    addTearDown(() {
+      if (tmp2.existsSync()) tmp2.deleteSync(recursive: true);
+    });
+    final snapDir2 = Directory('${tmp2.path}${Platform.pathSeparator}snapshots');
+    await snapDir2.create(recursive: true);
+    final legacy2 = File(
+      '${snapDir2.path}${Platform.pathSeparator}stock_snapshot_slot_0.json',
+    );
+    await legacy2.writeAsString(
+      jsonEncode({
+        'slot': 0,
+        'backend': 'mediatek_at',
+        'captured_at': DateTime.now().toUtc().toIso8601String(),
+        'selection': {
+          'lte': ['b99'],
+        },
+      }),
+    );
+
+    final ctrlBadLegacy = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp2),
+    );
+    await ctrlBadLegacy.initialize();
+    expect(ctrlBadLegacy.stockSnapshot?.selection['lte'], ['b1', 'b3', 'b7']);
+
+    final tmp3 = Directory.systemTemp.createTempSync('band_ctrl_legacy_ok_');
+    addTearDown(() {
+      if (tmp3.existsSync()) tmp3.deleteSync(recursive: true);
+    });
+    final snapDir3 = Directory('${tmp3.path}${Platform.pathSeparator}snapshots');
+    await snapDir3.create(recursive: true);
+    await File(
+      '${snapDir3.path}${Platform.pathSeparator}stock_snapshot_slot_0.json',
+    ).writeAsString(
+      jsonEncode({
+        'slot': 0,
+        'backend': 'mediatek_at',
+        'captured_at': DateTime.now().toUtc().toIso8601String(),
+        'selection': {
+          'lte': ['b1', 'b3'],
+        },
+      }),
+    );
+    final ctrlGoodLegacy = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp3),
+    );
+    await ctrlGoodLegacy.initialize();
+    expect(ctrlGoodLegacy.stockSnapshot?.selection['lte'], ['b1', 'b3']);
+  });
+
+  test('blocks slot switch and mutations while busy and pins active write slot', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_busy_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final backend = FakeBandBackend(nrSplit: false);
+    addTearDown(backend.dispose);
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    await ctrl.initialize();
+    ctrl.setReadOnlyMode(false);
+    ctrl.toggleBand('lte', 'b7', false);
+
+    final setCompleter = Completer<BandsSnapshot>();
+    backend.customSetBands = (slot, selection) {
+      backend.enabled = Map.from(selection);
+      return setCompleter.future;
+    };
+
+    final applyFuture = ctrl.applyChanges();
+    await Future<void>.delayed(Duration.zero);
+    expect(ctrl.busy, isTrue);
+
+    await ctrl.selectSlot(1);
+    ctrl.toggleBand('lte', 'b3', false);
+    expect(ctrl.selectedSlot, 0);
+    expect(ctrl.isBandEnabled('lte', 'b3'), isTrue);
+
+    backend.customSetBands = null;
+    setCompleter.complete(await backend.getBands(0));
+    expect(await applyFuture, isTrue);
+    expect(backend.lastSetSlot, 0);
+    expect(ctrl.busy, isFalse);
+
+    final refreshCompleter = Completer<BandsSnapshot>();
+    final requestedSlots = <int>[];
+    backend.customGetBands = (slot) {
+      requestedSlots.add(slot);
+      return refreshCompleter.future;
+    };
+    final refreshFuture = ctrl.refreshBands();
+    await Future<void>.delayed(Duration.zero);
+    await ctrl.selectSlot(1);
+    expect(ctrl.selectedSlot, 0);
+    expect(requestedSlots, [0]);
+
+    backend.customGetBands = null;
+    refreshCompleter.complete(await backend.getBands(0));
+    await refreshFuture;
+    expect(ctrl.busy, isFalse);
+  });
+
+  test('clears slot state on failed SIM 2 switch and recovers on SIM 1', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_fail_slot_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final backend = FakeBandBackend(nrSplit: false);
+    addTearDown(backend.dispose);
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    await ctrl.initialize();
+    ctrl.setReadOnlyMode(false);
+
+    backend.customGetBands = (slot) async {
+      if (slot == 1) {
+        throw const DaemonException(
+          code: 'transport_error',
+          message: 'SIM 2 AT channel unavailable',
+        );
+      }
+      backend.customGetBands = null;
+      return backend.getBands(slot);
+    };
+
+    await ctrl.selectSlot(1);
+    expect(ctrl.selectedSlot, 1);
+    expect(ctrl.snapshot, isNull);
+    expect(ctrl.stockSnapshot, isNull);
+    expect(ctrl.liveChannels, isEmpty);
+    expect(ctrl.hasPendingChanges, isFalse);
+    expect(ctrl.lastError, contains('SIM 2 AT channel unavailable'));
+    expect(await ctrl.applyChanges(), isFalse);
+    expect(backend.setCalls, 0);
+
+    await ctrl.selectSlot(0);
+    expect(ctrl.selectedSlot, 0);
+    expect(ctrl.snapshot?.slot, 0);
+    expect(ctrl.stockSnapshot?.slot, 0);
+    expect(ctrl.lastError, isNull);
   });
 }
