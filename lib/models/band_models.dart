@@ -273,6 +273,7 @@ class StockSnapshot {
     required this.backend,
     required this.capturedAt,
     required this.selection,
+    this.deviceId,
     this.rawRestoreCmd,
   });
 
@@ -280,6 +281,7 @@ class StockSnapshot {
   final String backend;
   final DateTime capturedAt;
   final Map<String, List<String>> selection;
+  final String? deviceId;
   final String? rawRestoreCmd;
 
   Map<String, dynamic> toJson() => {
@@ -287,6 +289,7 @@ class StockSnapshot {
     'backend': backend,
     'captured_at': capturedAt.toUtc().toIso8601String(),
     'selection': selection,
+    'device_id': deviceId,
     'raw_restore_cmd': rawRestoreCmd,
   };
 
@@ -298,6 +301,7 @@ class StockSnapshot {
           .map((e) => e.toString())
           .toList();
     }
+    final rawDeviceId = (json['device_id'] as String?)?.trim();
     return StockSnapshot(
       slot: (json['slot'] as num?)?.toInt() ?? 0,
       backend: json['backend'] as String? ?? 'unknown',
@@ -305,6 +309,7 @@ class StockSnapshot {
           DateTime.tryParse(json['captured_at'] as String? ?? '')?.toUtc() ??
           DateTime.now().toUtc(),
       selection: parsedSel,
+      deviceId: (rawDeviceId == null || rawDeviceId.isEmpty) ? null : rawDeviceId,
       rawRestoreCmd: json['raw_restore_cmd'] as String?,
     );
   }

@@ -75,6 +75,18 @@ pub trait ModemBackend: Send {
         is_reset: bool,
     ) -> Result<BandsSnapshot, BackendError>;
 
+    fn reset_stock(
+        &mut self,
+        slot: u8,
+        snapshot: &BandSelection,
+        raw_restore_cmd: Option<&str>,
+        persistent: bool,
+        dry_run: bool,
+    ) -> Result<BandsSnapshot, BackendError> {
+        let _ = raw_restore_cmd;
+        self.set_bands(slot, snapshot, persistent, dry_run, true, true)
+    }
+
     fn live_rf(&mut self, slot: u8) -> Result<LiveRfResult, BackendError>;
 
     fn diagnostics(&mut self) -> Result<DiagnosticsReport, BackendError>;

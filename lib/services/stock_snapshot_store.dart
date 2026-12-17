@@ -8,6 +8,8 @@ import '../models/band_models.dart';
 class StockSnapshotStore {
   StockSnapshotStore({this._dirProvider});
 
+  static int _tmpSeq = 0;
+
   final Future<Directory> Function()? _dirProvider;
 
   String _sanitizeBackend(String backend) {
@@ -56,14 +58,19 @@ class StockSnapshotStore {
     }
   }
 
-  Future<StockSnapshot?> load(int slot, {required String backend}) async {
-    if (backend.trim().isEmpty) return null;
+  Future<StockSnapshot?> load(
+    int slot, {
+    required String backend,
+    required String deviceId,
+  }) async {
+    if (backend.trim().isEmpty || deviceId.trim().isEmpty) return null;
     final scoped = await _scopedSlotFile(slot, backend);
     if (await scoped.exists()) {
       final loaded = await _readSnapshot(scoped);
       if (loaded != null &&
           loaded.slot == slot &&
           loaded.backend == backend &&
+          loaded.deviceId == deviceId &&
           loaded.selection.isNotEmpty) {
         return loaded;
       }
@@ -75,6 +82,7 @@ class StockSnapshotStore {
       if (loaded != null &&
           loaded.slot == slot &&
           loaded.backend == backend &&
+          loaded.deviceId == deviceId &&
           !loaded.backend.startsWith('mock_') &&
           loaded.selection.isNotEmpty) {
         return loaded;
@@ -84,22 +92,37 @@ class StockSnapshotStore {
   }
 
   Future<StockSnapshot> saveAtomicAndVerify(StockSnapshot snapshot) async {
+    final deviceId = snapshot.deviceId?.trim() ?? '';
+    if (deviceId.isEmpty) {
+      throw const DaemonException(
+        code: 'stock_snapshot_required',
+        message: 'Stock snapshot requires a non-empty device origin ID.',
+      );
+    }
     final target = await _scopedSlotFile(snapshot.slot, snapshot.backend);
-    final tmp = File('${target.path}.tmp');
+    final tmp = File(
+      '${target.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.${++_tmpSeq}.tmp',
+    );
     final encoded = const JsonEncoder.withIndent('  ').convert(snapshot.toJson());
 
-    final raf = await tmp.open(mode: FileMode.writeOnly);
     try {
-      await raf.writeString(encoded);
-      await raf.flush();
-    } finally {
-      await raf.close();
-    }
+      final raf = await tmp.open(mode: FileMode.writeOnly);
+      try {
+        await raf.writeString(encoded);
+        await raf.flush();
+      } finally {
+        await raf.close();
+      }
 
-    if (await target.exists()) {
-      await target.delete();
+      await tmp.rename(target.path);
+    } catch (_) {
+      if (await tmp.exists()) {
+        try {
+          await tmp.delete();
+        } catch (_) {}
+      }
+      rethrow;
     }
-    await tmp.rename(target.path);
 
     // Readback verification gate before enabling modem writes.
     final verifyRaw = await target.readAsString();
@@ -108,10 +131,12 @@ class StockSnapshotStore {
     );
     if (verified.slot != snapshot.slot ||
         verified.backend != snapshot.backend ||
+        verified.deviceId != deviceId ||
+        verified.rawRestoreCmd != snapshot.rawRestoreCmd ||
         verified.selection.isEmpty) {
       throw const DaemonException(
         code: 'stock_snapshot_required',
-        message: 'Verified stock snapshot failed slot/backend verification.',
+        message: 'Verified stock snapshot failed slot/backend/device verification.',
       );
     }
     return verified;

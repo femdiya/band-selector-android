@@ -1,8 +1,10 @@
 package io.github.femdiya.bandselector
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import com.topjohnwu.superuser.Shell
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
@@ -15,6 +17,7 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -135,7 +138,19 @@ class RootDaemonBridge(
             "isRoot" to shell.isRoot,
             "selinux" to selinux,
             "manager" to manager,
+            "deviceId" to computeDeviceOriginId(),
         )
+    }
+
+    private fun computeDeviceOriginId(): String {
+        val androidId = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ANDROID_ID,
+        )?.trim().orEmpty()
+        if (androidId.isEmpty()) return ""
+        val material = "v1|$androidId|${Build.MANUFACTURER}|${Build.BRAND}|${Build.DEVICE}|${Build.MODEL}|${Build.HARDWARE}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun startDaemon(mockProfile: String?): Map<String, Any?> {

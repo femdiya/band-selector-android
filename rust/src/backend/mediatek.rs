@@ -148,20 +148,190 @@ pub fn parse_epbse_response(lines: &[String]) -> Result<EpbseMasks, BackendError
     ))
 }
 
+fn decode_gsm_words(words: &[u32]) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (chunk_idx, &word) in words.iter().enumerate() {
+        for bit in 0..32u32 {
+            if (word & (1u32 << bit)) == 0 {
+                continue;
+            }
+            let global_bit = chunk_idx * 32 + bit as usize;
+            if let Some((_, canonical)) = MTK_GSM_BITS.iter().find(|(b, _)| *b as usize == global_bit)
+            {
+                keys.push((*canonical).to_string());
+            } else {
+                keys.push(format!("gsm_bit_{global_bit}"));
+            }
+        }
+    }
+    keys
+}
+
+fn encode_gsm_words(keys: &[String], chunk_count: usize) -> Result<Vec<u32>, BackendError> {
+    let mut words = vec![0u32; chunk_count.max(1)];
+    for key in keys {
+        if let Some(&(bit, _)) = MTK_GSM_BITS.iter().find(|(_, k)| *k == key.as_str()) {
+            words[0] |= 1u32 << bit;
+            continue;
+        }
+        if let Some(bit_str) = key.strip_prefix("gsm_bit_") {
+            let bit = bit_str.parse::<usize>().map_err(|_| {
+                BackendError::new(
+                    ErrorCode::UnsupportedBandRequested,
+                    format!("Unknown MTK GSM band key '{key}'"),
+                )
+            })?;
+            if bit < 8 {
+                return Err(BackendError::new(
+                    ErrorCode::UnsupportedBandRequested,
+                    format!("Non-canonical MTK GSM band key '{key}'"),
+                ));
+            }
+            let chunk_idx = bit / 32;
+            let bit_in_word = (bit % 32) as u32;
+            if chunk_idx >= words.len() {
+                return Err(BackendError::new(
+                    ErrorCode::UnsupportedBandRequested,
+                    format!(
+                        "GSM band '{key}' exceeds modem's mask width ({} chunks).",
+                        words.len()
+                    ),
+                ));
+            }
+            words[chunk_idx] |= 1u32 << bit_in_word;
+            continue;
+        }
+        return Err(BackendError::new(
+            ErrorCode::UnsupportedBandRequested,
+            format!("Unknown MTK GSM band key '{key}'"),
+        ));
+    }
+    Ok(words)
+}
+
+fn merge_band_selections(base: &BandSelection, extra: &BandSelection) -> BandSelection {
+    let mut merged = base.clone();
+    for (rat, keys) in extra {
+        let entry = merged.entry(rat.clone()).or_default();
+        for key in keys {
+            if !entry.iter().any(|existing| existing == key) {
+                entry.push(key.clone());
+            }
+        }
+    }
+    merged
+}
+
+pub fn parse_epbseh_set_command(cmd: &str) -> Result<EpbsehMasks, BackendError> {
+    let trimmed = cmd.trim();
+    if trimmed.contains(['\r', '\n', ';']) {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            "Invalid AT+EPBSEH command: forbidden control or separator characters.",
+        ));
+    }
+    let rest = trimmed.strip_prefix("AT+EPBSEH=").ok_or_else(|| {
+        BackendError::new(
+            ErrorCode::ProtocolError,
+            "Invalid AT+EPBSEH command prefix.",
+        )
+    })?;
+    let parts: Vec<&str> = rest.split(',').collect();
+    if parts.len() != 4 {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            format!(
+                "Invalid AT+EPBSEH field count: expected 4, got {}.",
+                parts.len()
+            ),
+        ));
+    }
+    let mut fields = Vec::with_capacity(4);
+    for (idx, part) in parts.iter().enumerate() {
+        let inner = part
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or_else(|| {
+                BackendError::new(
+                    ErrorCode::ProtocolError,
+                    format!("AT+EPBSEH field #{idx} must be double-quoted."),
+                )
+            })?
+            .to_ascii_uppercase();
+        if inner.is_empty()
+            || !inner.len().is_multiple_of(8)
+            || !inner.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(BackendError::new(
+                ErrorCode::ProtocolError,
+                format!("Malformed AT+EPBSEH hex mask field #{idx}: '{inner}'."),
+            ));
+        }
+        fields.push(inner);
+    }
+    Ok(EpbsehMasks {
+        gsm: fields[0].clone(),
+        umts: fields[1].clone(),
+        lte: fields[2].clone(),
+        nr: fields[3].clone(),
+    })
+}
+
+pub fn parse_epbse_set_command(cmd: &str) -> Result<EpbseMasks, BackendError> {
+    let trimmed = cmd.trim();
+    if trimmed.contains(['\r', '\n', ';']) {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            "Invalid AT+EPBSE command: forbidden control or separator characters.",
+        ));
+    }
+    let rest = trimmed.strip_prefix("AT+EPBSE=").ok_or_else(|| {
+        BackendError::new(
+            ErrorCode::ProtocolError,
+            "Invalid AT+EPBSE command prefix.",
+        )
+    })?;
+    let parts: Vec<&str> = rest.split(',').collect();
+    if parts.len() != 4 {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            format!(
+                "Invalid AT+EPBSE field count: expected 4, got {}.",
+                parts.len()
+            ),
+        ));
+    }
+    let parse_u32 = |s: &str, idx: usize| -> Result<u32, BackendError> {
+        let t = s.trim();
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BackendError::new(
+                ErrorCode::ProtocolError,
+                format!("Invalid decimal AT+EPBSE field #{idx}: '{t}'."),
+            ));
+        }
+        t.parse::<u32>().map_err(|_| {
+            BackendError::new(
+                ErrorCode::ProtocolError,
+                format!("Out-of-range AT+EPBSE field #{idx}: '{t}'."),
+            )
+        })
+    };
+    Ok(EpbseMasks {
+        gsm: parse_u32(parts[0], 0)?,
+        umts: parse_u32(parts[1], 1)?,
+        lte_1_32: parse_u32(parts[2], 2)?,
+        lte_33_64: parse_u32(parts[3], 3)?,
+    })
+}
+
 pub fn decode_epbseh_selection(masks: &EpbsehMasks) -> Result<BandSelection, BackendError> {
     let mut sel = BandSelection::new();
 
     let gsm_words = parse_hex_chunks(&masks.gsm)?;
-    if let Some(&word) = gsm_words.first() {
-        let mut gsm_keys = Vec::new();
-        for &(bit, key) in MTK_GSM_BITS {
-            if (word & (1u32 << bit)) != 0 {
-                gsm_keys.push(key.to_string());
-            }
-        }
-        if !gsm_keys.is_empty() {
-            sel.insert("gsm".to_string(), gsm_keys);
-        }
+    let gsm_keys = decode_gsm_words(&gsm_words);
+    if !gsm_keys.is_empty() {
+        sel.insert("gsm".to_string(), gsm_keys);
     }
 
     let umts_words = parse_hex_chunks(&masks.umts)?;
@@ -189,22 +359,10 @@ pub fn encode_epbseh_selection(
     selection: &BandSelection,
     chunk_counts: [usize; 4],
 ) -> Result<EpbsehMasks, BackendError> {
-    let mut gsm_words = vec![0u32; chunk_counts[0].max(1)];
-    if let Some(gsm_keys) = selection.get("gsm") {
-        for key in gsm_keys {
-            let bit = MTK_GSM_BITS
-                .iter()
-                .find(|(_, k)| *k == key.as_str())
-                .map(|(b, _)| *b)
-                .ok_or_else(|| {
-                    BackendError::new(
-                        ErrorCode::UnsupportedBandRequested,
-                        format!("Unknown MTK GSM band key '{key}'"),
-                    )
-                })?;
-            gsm_words[0] |= 1u32 << bit;
-        }
-    }
+    let gsm_words = encode_gsm_words(
+        selection.get("gsm").map(Vec::as_slice).unwrap_or(&[]),
+        chunk_counts[0].max(1),
+    )?;
 
     let umts_words = encode_sequential_chunks(
         selection.get("umts").map(Vec::as_slice).unwrap_or(&[]),
@@ -235,12 +393,7 @@ pub fn encode_epbseh_selection(
 
 pub fn decode_epbse_selection(masks: &EpbseMasks) -> BandSelection {
     let mut sel = BandSelection::new();
-    let mut gsm_keys = Vec::new();
-    for &(bit, key) in MTK_GSM_BITS {
-        if (masks.gsm & (1u32 << bit)) != 0 {
-            gsm_keys.push(key.to_string());
-        }
-    }
+    let gsm_keys = decode_gsm_words(&[masks.gsm]);
     if !gsm_keys.is_empty() {
         sel.insert("gsm".to_string(), gsm_keys);
     }
@@ -258,22 +411,10 @@ pub fn decode_epbse_selection(masks: &EpbseMasks) -> BandSelection {
 }
 
 pub fn encode_epbse_selection(selection: &BandSelection) -> Result<EpbseMasks, BackendError> {
-    let mut gsm = 0u32;
-    if let Some(keys) = selection.get("gsm") {
-        for key in keys {
-            let bit = MTK_GSM_BITS
-                .iter()
-                .find(|(_, k)| *k == key.as_str())
-                .map(|(b, _)| *b)
-                .ok_or_else(|| {
-                    BackendError::new(
-                        ErrorCode::UnsupportedBandRequested,
-                        format!("Unknown MTK GSM band key '{key}'"),
-                    )
-                })?;
-            gsm |= 1u32 << bit;
-        }
-    }
+    let gsm_words = encode_gsm_words(
+        selection.get("gsm").map(Vec::as_slice).unwrap_or(&[]),
+        1,
+    )?;
     let umts_words = encode_sequential_chunks(
         selection.get("umts").map(Vec::as_slice).unwrap_or(&[]),
         "b",
@@ -285,7 +426,7 @@ pub fn encode_epbse_selection(selection: &BandSelection) -> Result<EpbseMasks, B
         2,
     )?;
     let masks = EpbseMasks {
-        gsm,
+        gsm: gsm_words[0],
         umts: umts_words[0],
         lte_1_32: lte_words[0],
         lte_33_64: lte_words[1],
@@ -420,8 +561,9 @@ pub fn parse_oem_epbseh_pair(
     let cur_lines: Vec<String> = current_raw.lines().map(ToString::to_string).collect();
     let cap = parse_epbseh_response(&cap_lines)?;
     let cur = parse_epbseh_response(&cur_lines)?;
-    let supported_sel = decode_epbseh_selection(&cap)?;
+    let cap_sel = decode_epbseh_selection(&cap)?;
     let enabled_sel = decode_epbseh_selection(&cur)?;
+    let supported_sel = merge_band_selections(&cap_sel, &enabled_sel);
     Ok(BandsSnapshot {
         backend: "mediatek_at_oem_bridge".to_string(),
         transport: "IMtkRadioExModem::sendAtciRequest".to_string(),
@@ -553,8 +695,17 @@ impl MediaTekBackend {
             if let Ok(cap_masks) = parse_epbseh_response(&cap_lines) {
                 let cur_lines = transport.send_at("AT+EPBSEH?")?;
                 let cur_masks = parse_epbseh_response(&cur_lines)?;
-                let sup_sel = decode_epbseh_selection(&cap_masks)?;
+                let cap_sel = decode_epbseh_selection(&cap_masks)?;
                 let cur_sel = decode_epbseh_selection(&cur_masks)?;
+                let sup_sel = merge_band_selections(&cap_sel, &cur_sel);
+                let cap_chunks = cap_masks.chunk_counts();
+                let cur_chunks = cur_masks.chunk_counts();
+                let chunk_counts = [
+                    cap_chunks[0].max(cur_chunks[0]),
+                    cap_chunks[1].max(cur_chunks[1]),
+                    cap_chunks[2].max(cur_chunks[2]),
+                    cap_chunks[3].max(cur_chunks[3]),
+                ];
                 self.use_legacy_epbse = false;
                 let snapshot = BandsSnapshot {
                     backend: "mediatek_at".to_string(),
@@ -566,7 +717,7 @@ impl MediaTekBackend {
                     dry_run_preview_cmd: None,
                     families: build_families_from_selections(&sup_sel, &cur_sel),
                 };
-                return Ok((snapshot, cap_masks.chunk_counts(), false));
+                return Ok((snapshot, chunk_counts, false));
             }
         }
 
@@ -574,8 +725,9 @@ impl MediaTekBackend {
         let cap_masks = parse_epbse_response(&cap_lines)?;
         let cur_lines = transport.send_at("AT+EPBSE?")?;
         let cur_masks = parse_epbse_response(&cur_lines)?;
-        let sup_sel = decode_epbse_selection(&cap_masks);
+        let cap_sel = decode_epbse_selection(&cap_masks);
         let cur_sel = decode_epbse_selection(&cur_masks);
+        let sup_sel = merge_band_selections(&cap_sel, &cur_sel);
         self.use_legacy_epbse = true;
         let snapshot = BandsSnapshot {
             backend: "mediatek_at_legacy".to_string(),
@@ -588,6 +740,60 @@ impl MediaTekBackend {
             families: build_families_from_selections(&sup_sel, &cur_sel),
         };
         Ok((snapshot, [1, 1, 2, 0], true))
+    }
+
+    fn apply_at_command(
+        &mut self,
+        slot: u8,
+        cmd: &str,
+        verify_after: impl Fn(&BandsSnapshot) -> bool,
+    ) -> Result<BandsSnapshot, BackendError> {
+        let mut f = BTreeMap::new();
+        f.insert("cmd".to_string(), cmd.to_string());
+        emit_log(
+            LogLevel::Debug,
+            "bandd.mtk",
+            "Applying MediaTek band mask (live first)",
+            Some(f),
+        );
+
+        let transport = self.ensure_transport(slot)?;
+        let live_ok = transport.send_at(cmd).is_ok();
+        if live_ok {
+            if let Ok((after, _, _)) = self.query_state(slot) {
+                if verify_after(&after) {
+                    return Ok(after);
+                }
+            }
+        }
+
+        // Live write was rejected or ignored: fallback to RF cycle with RAII CFUN=1 guard.
+        emit_log(
+            LogLevel::Warn,
+            "bandd.mtk",
+            "Live AT+EPBSEH write did not apply; falling back to AT+CFUN=4/1 cycle",
+            None,
+        );
+        {
+            let transport = self.ensure_transport(slot)?;
+            let mut guard = RadioRestoreGuard {
+                transport,
+                armed: true,
+            };
+            guard.transport.send_at("AT+CFUN=4")?;
+            guard.transport.send_at(cmd)?;
+            guard.transport.send_at("AT+CFUN=1")?;
+            guard.armed = false;
+        }
+
+        let (after, _, _) = self.query_state(slot)?;
+        if !verify_after(&after) {
+            return Err(BackendError::new(
+                ErrorCode::ModemRejected,
+                "Modem accepted AT write, but readback mask did not match requested bands.",
+            ));
+        }
+        Ok(after)
     }
 }
 
@@ -654,52 +860,90 @@ impl ModemBackend for MediaTekBackend {
             is_reset,
         )?;
 
-        let mut f = BTreeMap::new();
-        f.insert("cmd".to_string(), preview_cmd.clone());
-        emit_log(
-            LogLevel::Debug,
-            "bandd.mtk",
-            "Applying MediaTek band mask (live first)",
-            Some(f),
-        );
+        self.apply_at_command(slot, &preview_cmd, |after| {
+            selections_match(selection, after)
+        })
+    }
 
-        let transport = self.ensure_transport(slot)?;
-        let live_ok = transport.send_at(&preview_cmd).is_ok();
-        if live_ok {
-            if let Ok((after, _, _)) = self.query_state(slot) {
-                if selections_match(selection, &after) {
-                    return Ok(after);
+    fn reset_stock(
+        &mut self,
+        slot: u8,
+        snapshot: &BandSelection,
+        raw_restore_cmd: Option<&str>,
+        persistent: bool,
+        dry_run: bool,
+    ) -> Result<BandsSnapshot, BackendError> {
+        let Some(raw) = raw_restore_cmd else {
+            return self.set_bands(slot, snapshot, persistent, dry_run, true, true);
+        };
+
+        let (current, chunk_counts, is_legacy) = self.query_state(slot)?;
+        let (canonical_cmd, decoded) = if is_legacy {
+            let parsed = parse_epbse_set_command(raw)?;
+            let decoded = decode_epbse_selection(&parsed);
+            (parsed.format_set_command(), decoded)
+        } else {
+            let parsed = parse_epbseh_set_command(raw)?;
+            if parsed.chunk_counts() != chunk_counts {
+                return Err(BackendError::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "Stock restore command mask width {:?} does not match modem width {:?}.",
+                        parsed.chunk_counts(),
+                        chunk_counts
+                    ),
+                ));
+            }
+            let decoded = decode_epbseh_selection(&parsed)?;
+            (parsed.format_set_command(), decoded)
+        };
+
+        verify_roundtrip(snapshot, &decoded)?;
+
+        if dry_run {
+            return Err(BackendError::new(
+                ErrorCode::ReadOnlyModeBlocked,
+                "Read-Only / Dry-Run mode is enabled; modem writes are blocked.",
+            )
+            .with_hint("Unlock write access in the UI to apply this AT command.")
+            .with_details(serde_json::json!({ "dry_run_preview_cmd": canonical_cmd })));
+        }
+
+        // Preserve firmware-omitted extended GSM bits from the verified restore command when resetting.
+        let mut reset_families = current.families.clone();
+        if let Some(ext_gsm) = decoded.get("gsm") {
+            let gsm_ext_keys: Vec<String> = ext_gsm
+                .iter()
+                .filter(|k| k.starts_with("gsm_bit_"))
+                .cloned()
+                .collect();
+            if !gsm_ext_keys.is_empty() {
+                if let Some(gsm_fam) = reset_families.iter_mut().find(|f| f.rat == "gsm") {
+                    for key in gsm_ext_keys {
+                        if !gsm_fam.bands.iter().any(|b| b.key == key) {
+                            gsm_fam.bands.push(make_band_entry("gsm", &key, true, false));
+                        }
+                    }
+                } else {
+                    let bands = gsm_ext_keys
+                        .iter()
+                        .map(|k| make_band_entry("gsm", k, true, false))
+                        .collect();
+                    reset_families.push(RatFamilyState {
+                        rat: "gsm".to_string(),
+                        label: rat_label("gsm").to_string(),
+                        bands,
+                    });
                 }
             }
         }
 
-        // Live write was rejected or ignored: fallback to RF cycle with RAII CFUN=1 guard.
-        emit_log(
-            LogLevel::Warn,
-            "bandd.mtk",
-            "Live AT+EPBSEH write did not apply; falling back to AT+CFUN=4/1 cycle",
-            None,
-        );
-        {
-            let transport = self.ensure_transport(slot)?;
-            let mut guard = RadioRestoreGuard {
-                transport,
-                armed: true,
-            };
-            guard.transport.send_at("AT+CFUN=4")?;
-            guard.transport.send_at(&preview_cmd)?;
-            guard.transport.send_at("AT+CFUN=1")?;
-            guard.armed = false;
-        }
+        validate_write(snapshot, &reset_families, false, true, true)?;
 
-        let (after, _, _) = self.query_state(slot)?;
-        if !selections_match(selection, &after) {
-            return Err(BackendError::new(
-                ErrorCode::ModemRejected,
-                "Modem accepted AT write, but readback mask did not match requested bands.",
-            ));
-        }
-        Ok(after)
+        self.apply_at_command(slot, &canonical_cmd, |after| {
+            selections_match(snapshot, after)
+                && after.raw_restore_cmd.as_deref() == Some(canonical_cmd.as_str())
+        })
     }
 
     fn live_rf(&mut self, slot: u8) -> Result<LiveRfResult, BackendError> {
@@ -1347,5 +1591,160 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::TransportError);
         assert!(err.message.contains("Timed out"));
+    }
+
+    #[test]
+    fn roundtrips_extended_and_multiword_gsm_bits_in_epbseh_and_epbse() {
+        let masks = EpbsehMasks {
+            gsm: "0001009A00000004".to_string(),
+            umts: "00000001".to_string(),
+            lte: "00000004".to_string(),
+            nr: "00000000".to_string(),
+        };
+        let sel = decode_epbseh_selection(&masks).expect("decoded");
+        assert_eq!(
+            sel.get("gsm").unwrap(),
+            &vec![
+                "egsm_900",
+                "dcs_1800",
+                "pcs_1900",
+                "gsm_850",
+                "gsm_bit_16",
+                "gsm_bit_34",
+            ]
+        );
+        let reencoded = encode_epbseh_selection(&sel, masks.chunk_counts()).expect("roundtrip");
+        assert_eq!(reencoded, masks);
+
+        let legacy = EpbseMasks {
+            gsm: (1u32 << 1) | (1u32 << 16),
+            umts: 1,
+            lte_1_32: 4,
+            lte_33_64: 0,
+        };
+        let legacy_sel = decode_epbse_selection(&legacy);
+        assert_eq!(
+            legacy_sel.get("gsm").unwrap(),
+            &vec!["egsm_900", "gsm_bit_16"]
+        );
+        assert_eq!(encode_epbse_selection(&legacy_sel).unwrap(), legacy);
+
+        let mut bad_alias = BandSelection::new();
+        bad_alias.insert("gsm".into(), vec!["gsm_bit_3".into()]);
+        assert_eq!(
+            encode_epbseh_selection(&bad_alias, [1, 1, 1, 1])
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedBandRequested
+        );
+
+        let mut out_of_range = BandSelection::new();
+        out_of_range.insert("gsm".into(), vec!["gsm_bit_35".into()]);
+        assert_eq!(
+            encode_epbseh_selection(&out_of_range, [1, 1, 1, 1])
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedBandRequested
+        );
+    }
+
+    #[test]
+    fn preserves_active_gsm_bits_omitted_from_capabilities_in_get_and_set() {
+        let cap = "+EPBSEH: \"0000009A\",\"00000001\",\"00000005\",\"00000000\"".to_string();
+        let cur = "+EPBSEH: \"0001009A\",\"00000001\",\"00000005\",\"00000000\"".to_string();
+        let after_write = "+EPBSEH: \"0001009A\",\"00000001\",\"00000004\",\"00000000\"".to_string();
+        let fake = FakeAt::new(vec![
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![cur.clone(), "OK".to_string()]),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![cur, "OK".to_string()]),
+            Ok(vec!["OK".to_string()]), // live write
+            Ok(vec![cap, "OK".to_string()]),
+            Ok(vec![after_write.clone(), "OK".to_string()]),
+        ]);
+        let mut backend = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake));
+        let snap = backend.get_bands(0).expect("get_bands");
+        let gsm_fam = snap.families.iter().find(|f| f.rat == "gsm").unwrap();
+        assert!(gsm_fam.bands.iter().any(|b| b.key == "gsm_bit_16" && b.enabled));
+
+        let mut next_sel = BandSelection::new();
+        next_sel.insert(
+            "gsm".into(),
+            vec![
+                "egsm_900".into(),
+                "dcs_1800".into(),
+                "pcs_1900".into(),
+                "gsm_850".into(),
+                "gsm_bit_16".into(),
+            ],
+        );
+        next_sel.insert("umts".into(), vec!["b1".into()]);
+        next_sel.insert("lte".into(), vec!["b3".into()]);
+        let updated = backend
+            .set_bands(0, &next_sel, false, false, true, false)
+            .expect("set_bands preserves omitted gsm_bit_16");
+        assert_eq!(
+            updated.raw_restore_cmd.as_deref(),
+            Some("AT+EPBSEH=\"0001009A\",\"00000001\",\"00000004\",\"00000000\"")
+        );
+    }
+
+    #[test]
+    fn reset_stock_uses_canonical_raw_restore_cmd_and_rejects_tampered_cmds() {
+        let cap =
+            "+EPBSEH: \"0000009A00000000\",\"00000001\",\"00000005\",\"00000000\"".to_string();
+        let modified_cur =
+            "+EPBSEH: \"0000009A00000000\",\"00000001\",\"00000004\",\"00000000\"".to_string();
+        let stock_cmd = "AT+EPBSEH=\"0001009A00000004\",\"00000001\",\"00000005\",\"00000000\"";
+        let stock_cur =
+            "+EPBSEH: \"0001009A00000004\",\"00000001\",\"00000005\",\"00000000\"".to_string();
+
+        let fake = FakeAt::new(vec![
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![modified_cur.clone(), "OK".to_string()]),
+            Ok(vec!["OK".to_string()]),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![stock_cur, "OK".to_string()]),
+        ]);
+        let mut backend = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake));
+        let mut stock_sel = BandSelection::new();
+        stock_sel.insert(
+            "gsm".into(),
+            vec![
+                "egsm_900".into(),
+                "dcs_1800".into(),
+                "pcs_1900".into(),
+                "gsm_850".into(),
+                "gsm_bit_16".into(),
+                "gsm_bit_34".into(),
+            ],
+        );
+        stock_sel.insert("umts".into(), vec!["b1".into()]);
+        stock_sel.insert("lte".into(), vec!["b1".into(), "b3".into()]);
+
+        let restored = backend
+            .reset_stock(0, &stock_sel, Some(stock_cmd), false, false)
+            .expect("reset_stock succeeds with raw_restore_cmd");
+        assert_eq!(restored.raw_restore_cmd.as_deref(), Some(stock_cmd));
+
+        // Reject injected, malformed, wrong-width, and snapshot-mismatched raw commands.
+        for bad_cmd in [
+            "AT+EPBSEH=\"0001009A00000004\",\"00000001\",\"00000005\",\"00000000\";AT+CFUN=0",
+            "AT+EPBSEH=\"0001009A00000004\",\"00000001\",\"00000005\",\"00000000\"\r\nAT",
+            "AT+EPBSEH=\"ZZZZ\",\"00000001\",\"00000005\",\"00000000\"",
+            "AT+EPBSEH=\"0001009A\",\"00000001\",\"00000005\",\"00000000\"",
+            "AT+EPBSEH=\"0000009A00000000\",\"00000001\",\"00000004\",\"00000000\"",
+        ] {
+            let fake_err = FakeAt::new(vec![
+                Ok(vec![cap.clone(), "OK".to_string()]),
+                Ok(vec![modified_cur.clone(), "OK".to_string()]),
+            ]);
+            let mut b = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake_err));
+            assert!(
+                b.reset_stock(0, &stock_sel, Some(bad_cmd), false, false)
+                    .is_err(),
+                "expected error for bad_cmd={bad_cmd}"
+            );
+        }
     }
 }

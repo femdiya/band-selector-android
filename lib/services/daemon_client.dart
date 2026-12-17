@@ -22,6 +22,7 @@ abstract class BandBackendClient {
   Future<BandsSnapshot> resetStock({
     required int slot,
     required Map<String, List<String>> snapshot,
+    String? rawRestoreCmd,
     required bool persistent,
     required bool dryRun,
   });
@@ -111,6 +112,7 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
   Future<BandsSnapshot> resetStock({
     required int slot,
     required Map<String, List<String>> snapshot,
+    String? rawRestoreCmd,
     required bool persistent,
     required bool dryRun,
   }) async {
@@ -118,6 +120,7 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
       'op': 'reset_stock',
       'slot': slot,
       'snapshot': snapshot,
+      'raw_restore_cmd': ?rawRestoreCmd,
       'persistent': persistent,
       'dry_run': dryRun,
     });

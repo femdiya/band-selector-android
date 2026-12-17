@@ -39,20 +39,21 @@ class BandsScreen extends StatelessWidget {
                         enabled: !controller.busy,
                         onSelected: (action) =>
                             _handleMenuAction(context, action),
-                        itemBuilder: (_) => const [
+                        itemBuilder: (_) => [
                           PopupMenuItem(
                             value: 'reset_stock',
-                            child: Text('Reset to Stock'),
+                            enabled: controller.hasValidStockSnapshot,
+                            child: const Text('Reset to Stock'),
                           ),
-                          PopupMenuItem(
+                          const PopupMenuItem(
                             value: 'copy_diag',
                             child: Text('Copy Diagnostics'),
                           ),
-                          PopupMenuItem(
+                          const PopupMenuItem(
                             value: 'mock_mtk',
                             child: Text('Demo Mock: Dimensity 9300+'),
                           ),
-                          PopupMenuItem(
+                          const PopupMenuItem(
                             value: 'mock_qcom',
                             child: Text('Demo Mock: Snapdragon'),
                           ),
@@ -150,6 +151,8 @@ class BandsScreen extends StatelessWidget {
   Future<void> _handleMenuAction(BuildContext context, String action) async {
     switch (action) {
       case 'reset_stock':
+        if (!controller.hasValidStockSnapshot) return;
+        final slotAtDialogOpen = controller.selectedSlot;
         final confirmed = await showDialog<bool>(
           context: context,
           builder: (ctx) => AlertDialog(
@@ -169,8 +172,8 @@ class BandsScreen extends StatelessWidget {
             ],
           ),
         );
-        if (confirmed == true) {
-          await controller.resetToStock();
+        if (confirmed == true && context.mounted) {
+          await controller.resetToStock(expectedSlot: slotAtDialogOpen);
         }
       case 'copy_diag':
         final text = await controller.buildDiagnosticsHeader();
@@ -188,6 +191,7 @@ class BandsScreen extends StatelessWidget {
   }
 
   Future<void> _confirmAndApply(BuildContext context) async {
+    final slotAtDialogOpen = controller.selectedSlot;
     if (!controller.readOnlyMode && controller.removesServingBand) {
       final proceed = await showDialog<bool>(
         context: context,
@@ -208,9 +212,9 @@ class BandsScreen extends StatelessWidget {
           ],
         ),
       );
-      if (proceed != true) return;
+      if (proceed != true || !context.mounted) return;
     }
-    await controller.applyChanges();
+    await controller.applyChanges(expectedSlot: slotAtDialogOpen);
   }
 }
 
@@ -344,7 +348,7 @@ class _ReadOnlyCard extends StatelessWidget {
                 ],
               ),
             );
-            if (confirm == true) {
+            if (confirm == true && context.mounted) {
               controller.setReadOnlyMode(false);
             }
           } else {

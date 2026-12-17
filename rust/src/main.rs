@@ -54,9 +54,16 @@ fn dispatch(backend: &mut dyn ModemBackend, req: Request) -> Response {
         Command::ResetStock {
             slot,
             snapshot,
+            raw_restore_cmd,
             persistent,
             dry_run,
-        } => match backend.set_bands(slot, &snapshot, persistent, dry_run, true, true) {
+        } => match backend.reset_stock(
+            slot,
+            &snapshot,
+            raw_restore_cmd.as_deref(),
+            persistent,
+            dry_run,
+        ) {
             Ok(snap) => Response::success(id, snap),
             Err(e) => Response::failure(id, e.into_payload()),
         },

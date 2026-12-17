@@ -43,7 +43,13 @@ pub fn lookup_band(rat: &str, key: &str) -> BandMeta {
             "pgsm_900" => meta(900, "P-GSM-900", "900 MHz (Primary)"),
             "dcs_1800" => meta(1800, "DCS-1800", "1800 MHz"),
             "pcs_1900" => meta(1900, "PCS-1900", "1900 MHz"),
-            _ => fallback_meta(key),
+            _ => {
+                if let Some(bit) = key.strip_prefix("gsm_bit_").and_then(|s| s.parse::<u16>().ok()) {
+                    meta(bit, &format!("GSM-BIT{bit}"), "Extended GSM Firmware Bit")
+                } else {
+                    fallback_meta(key)
+                }
+            }
         },
         "umts" => {
             let num = parse_prefixed_num(key, "b");

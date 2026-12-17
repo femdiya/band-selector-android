@@ -10,13 +10,15 @@ import 'package:band_selector/state/band_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class FakeBandBackend implements BandBackendClient {
-  FakeBandBackend({this.nrSplit = false});
+  FakeBandBackend({this.nrSplit = false, this.deviceId = 'test-device-origin-1'});
 
   final bool nrSplit;
+  String? deviceId;
   final _events = StreamController<Map<dynamic, dynamic>>.broadcast();
   int setCalls = 0;
   int resetCalls = 0;
   int? lastSetSlot;
+  String? lastResetRawRestoreCmd;
   List<SimSlotInfo> slots = const [];
   Future<BandsSnapshot> Function(int slot)? customGetBands;
   Future<BandsSnapshot> Function(
@@ -43,6 +45,7 @@ class FakeBandBackend implements BandBackendClient {
     'granted': true,
     'manager': 'Magisk',
     'selinux': 'u:r:su:s0',
+    if (deviceId != null) 'deviceId': deviceId,
   };
 
   @override
@@ -130,10 +133,12 @@ class FakeBandBackend implements BandBackendClient {
   Future<BandsSnapshot> resetStock({
     required int slot,
     required Map<String, List<String>> snapshot,
+    String? rawRestoreCmd,
     required bool persistent,
     required bool dryRun,
   }) async {
     resetCalls++;
+    lastResetRawRestoreCmd = rawRestoreCmd;
     enabled = Map.from(snapshot);
     return getBands(slot);
   }
@@ -284,6 +289,7 @@ void main() {
     await ctrl.initialize();
     expect(ctrl.stockSnapshot?.backend, 'mediatek_at');
     expect(ctrl.stockSnapshot?.selection['lte'], ['b1', 'b3', 'b7']);
+    expect(ctrl.stockSnapshot?.deviceId, 'test-device-origin-1');
     expect(
       File(
         '${snapDir.path}${Platform.pathSeparator}stock_snapshot_mediatek_at_slot_0.json',
@@ -291,7 +297,7 @@ void main() {
       isTrue,
     );
 
-    // Legacy real snapshot with unsupported bands is rejected; valid real one is honored.
+    // Unbound legacy snapshot (missing device_id) must be rejected; device-bound snapshot is honored.
     final tmp2 = Directory.systemTemp.createTempSync('band_ctrl_legacy_');
     addTearDown(() {
       if (tmp2.existsSync()) tmp2.deleteSync(recursive: true);
@@ -307,18 +313,20 @@ void main() {
         'backend': 'mediatek_at',
         'captured_at': DateTime.now().toUtc().toIso8601String(),
         'selection': {
-          'lte': ['b99'],
+          'lte': ['b1', 'b3'],
         },
+        'raw_restore_cmd':
+            'AT+EPBSEH="0000009A","00000081","00000045","00000001"',
       }),
     );
 
-    final ctrlBadLegacy = BandController(
+    final ctrlUnboundLegacy = BandController(
       backend: backend,
       logs: logs,
       snapshots: StockSnapshotStore(dirProvider: () async => tmp2),
     );
-    await ctrlBadLegacy.initialize();
-    expect(ctrlBadLegacy.stockSnapshot?.selection['lte'], ['b1', 'b3', 'b7']);
+    await ctrlUnboundLegacy.initialize();
+    expect(ctrlUnboundLegacy.stockSnapshot?.selection['lte'], ['b1', 'b3', 'b7']);
 
     final tmp3 = Directory.systemTemp.createTempSync('band_ctrl_legacy_ok_');
     addTearDown(() {
@@ -332,10 +340,13 @@ void main() {
       jsonEncode({
         'slot': 0,
         'backend': 'mediatek_at',
+        'device_id': 'test-device-origin-1',
         'captured_at': DateTime.now().toUtc().toIso8601String(),
         'selection': {
           'lte': ['b1', 'b3'],
         },
+        'raw_restore_cmd':
+            'AT+EPBSEH="0000009A","00000081","00000045","00000001"',
       }),
     );
     final ctrlGoodLegacy = BandController(
@@ -409,7 +420,7 @@ void main() {
     expect(ctrl.busy, isFalse);
   });
 
-  test('clears slot state on failed SIM 2 switch and recovers on SIM 1', () async {
+  test('keeps SIM 1 state intact on failed SIM 2 switch and switches once SIM 2 recovers', () async {
     final tmp = Directory.systemTemp.createTempSync('band_ctrl_fail_slot_');
     final logs = LogStore(
       logDirProvider: () async => tmp,
@@ -443,19 +454,134 @@ void main() {
     };
 
     await ctrl.selectSlot(1);
-    expect(ctrl.selectedSlot, 1);
-    expect(ctrl.snapshot, isNull);
-    expect(ctrl.stockSnapshot, isNull);
-    expect(ctrl.liveChannels, isEmpty);
-    expect(ctrl.hasPendingChanges, isFalse);
-    expect(ctrl.lastError, contains('SIM 2 AT channel unavailable'));
-    expect(await ctrl.applyChanges(), isFalse);
-    expect(backend.setCalls, 0);
-
-    await ctrl.selectSlot(0);
     expect(ctrl.selectedSlot, 0);
     expect(ctrl.snapshot?.slot, 0);
     expect(ctrl.stockSnapshot?.slot, 0);
+    expect(ctrl.liveChannels, isNotEmpty);
+    expect(ctrl.lastError, contains('SIM 2 AT channel unavailable'));
+
+    backend.customGetBands = null;
+    await ctrl.selectSlot(1);
+    expect(ctrl.selectedSlot, 1);
+    expect(ctrl.snapshot?.slot, 1);
+    expect(ctrl.stockSnapshot?.slot, 1);
     expect(ctrl.lastError, isNull);
   });
+
+  test('rejects cross-device snapshots and fails closed when device origin is missing', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_device_id_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final store = StockSnapshotStore(dirProvider: () async => tmp);
+    await store.saveAtomicAndVerify(
+      StockSnapshot(
+        slot: 0,
+        backend: 'mediatek_at',
+        capturedAt: DateTime.now().toUtc(),
+        selection: {'lte': ['b1']},
+        deviceId: 'other-device-origin',
+        rawRestoreCmd: 'AT+EPBSEH="0000009A","00000081","00000001","00000001"',
+      ),
+    );
+    // Overwrite existing target via saveAtomicAndVerify without prior delete.
+    final overwritten = await store.saveAtomicAndVerify(
+      StockSnapshot(
+        slot: 0,
+        backend: 'mediatek_at',
+        capturedAt: DateTime.now().toUtc(),
+        selection: {'lte': ['b3']},
+        deviceId: 'other-device-origin',
+        rawRestoreCmd: 'AT+EPBSEH="0000009A","00000081","00000004","00000001"',
+      ),
+    );
+    expect(overwritten.selection['lte'], ['b3']);
+
+    final backend = FakeBandBackend(nrSplit: false, deviceId: 'test-device-origin-1');
+    addTearDown(backend.dispose);
+    final ctrl = BandController(backend: backend, logs: logs, snapshots: store);
+    await ctrl.initialize();
+    // Cross-device snapshot rejected; fresh device-bound snapshot captured.
+    expect(ctrl.stockSnapshot?.deviceId, 'test-device-origin-1');
+    expect(ctrl.stockSnapshot?.selection['lte'], ['b1', 'b3', 'b7']);
+
+    // Missing deviceId on real backend must fail closed during initialize.
+    final noIdBackend = FakeBandBackend(nrSplit: false, deviceId: '');
+    addTearDown(noIdBackend.dispose);
+    final ctrlNoId = BandController(backend: noIdBackend, logs: logs, snapshots: store);
+    await ctrlNoId.initialize();
+    expect(ctrlNoId.snapshot, isNull);
+    expect(ctrlNoId.hasValidStockSnapshot, isFalse);
+    expect(ctrlNoId.lastError, contains('Device origin identity unavailable'));
+  });
+
+  test('refuses Reset to Stock without verified snapshot and forwards rawRestoreCmd when valid', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_reset_guard_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final backend = FakeBandBackend(nrSplit: false);
+    addTearDown(backend.dispose);
+
+    // Snapshot save failure must prevent exposing an unprotected loaded snapshot.
+    final failingStore = _FailingSaveSnapshotStore(dirProvider: () async => tmp);
+    final ctrlFailSave = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: failingStore,
+    );
+    await ctrlFailSave.initialize();
+    expect(ctrlFailSave.snapshot, isNull);
+    expect(ctrlFailSave.hasValidStockSnapshot, isFalse);
+    ctrlFailSave.setReadOnlyMode(false);
+    expect(await ctrlFailSave.resetToStock(), isFalse);
+    expect(backend.resetCalls, 0);
+
+    // Normal controller forwards rawRestoreCmd and enforces expectedSlot.
+    final store = StockSnapshotStore(dirProvider: () async => tmp);
+    final ctrl = BandController(backend: backend, logs: logs, snapshots: store);
+    await ctrl.initialize();
+    ctrl.setReadOnlyMode(false);
+
+    expect(await ctrl.applyChanges(expectedSlot: 1), isFalse);
+    expect(ctrl.lastError, contains('expected SIM 2'));
+    expect(backend.setCalls, 0);
+
+    expect(await ctrl.resetToStock(expectedSlot: 1), isFalse);
+    expect(ctrl.lastError, contains('expected SIM 2'));
+    expect(backend.resetCalls, 0);
+
+    expect(await ctrl.resetToStock(expectedSlot: 0), isTrue);
+    expect(backend.resetCalls, 1);
+    expect(
+      backend.lastResetRawRestoreCmd,
+      'AT+EPBSEH="0000009A","00000081","00000045","00000001"',
+    );
+  });
+}
+
+class _FailingSaveSnapshotStore extends StockSnapshotStore {
+  _FailingSaveSnapshotStore({super.dirProvider});
+
+  @override
+  Future<StockSnapshot> saveAtomicAndVerify(StockSnapshot snapshot) async {
+    throw const DaemonException(
+      code: 'stock_snapshot_required',
+      message: 'Simulated snapshot write failure',
+    );
+  }
 }

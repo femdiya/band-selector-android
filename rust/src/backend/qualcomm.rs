@@ -203,40 +203,62 @@ pub fn decode_dms_capabilities(tlvs: &[(u8, Vec<u8>)]) -> Result<BandSelection, 
     Ok(sel)
 }
 
-pub fn decode_nas_sys_sel_pref(tlvs: &[(u8, Vec<u8>)]) -> BandSelection {
+pub fn decode_nas_sys_sel_pref(tlvs: &[(u8, Vec<u8>)]) -> Result<BandSelection, BackendError> {
     let mut sel = BandSelection::new();
     let mut mode_pref: Option<u16> = None;
     let mut nr_mode: Option<u8> = None;
+    let mut has_ext_lte = false;
     for (tag, val) in tlvs {
         match *tag {
-            0x11 if val.len() >= 2 => {
+            0x11 => {
+                if val.len() < 2 {
+                    return Err(BackendError::new(
+                        ErrorCode::ProtocolError,
+                        format!(
+                            "Truncated QMI NAS Mode Preference TLV 0x11 ({} bytes).",
+                            val.len()
+                        ),
+                    ));
+                }
                 mode_pref = Some(u16::from_le_bytes([val[0], val[1]]));
             }
-            0x2B if !val.is_empty() => {
+            0x2B => {
+                if val.is_empty() || (val[0] & !0x03) != 0 {
+                    return Err(BackendError::new(
+                        ErrorCode::ProtocolError,
+                        "Malformed QMI NAS NR5G Mode Preference TLV 0x2B.",
+                    ));
+                }
                 nr_mode = Some(val[0]);
+            }
+            0x24 if val.len() >= 32 => {
+                has_ext_lte = true;
             }
             _ => {}
         }
     }
-    let allows = |mask: u16| mode_pref.is_none_or(|m| (m & mask) != 0);
+    let mode_pref = mode_pref.ok_or_else(|| {
+        BackendError::new(
+            ErrorCode::ProtocolError,
+            "Missing QMI NAS Mode Preference TLV (0x11).",
+        )
+    })?;
+    let allows = |mask: u16| (mode_pref & mask) != 0;
     let allow_nr_sa = allows(MODE_NR5G) && nr_mode.is_none_or(|m| (m & 0x01) == 0);
     let allow_nr_nsa = allows(MODE_NR5G) && nr_mode.is_none_or(|m| (m & 0x02) == 0);
     for (tag, val) in tlvs {
         match *tag {
             0x12 if val.len() >= 8 => {
                 let mask = u64::from_le_bytes(val[..8].try_into().expect("8 bytes"));
-                decode_gw_cdma_mask(mask, &mut sel);
-                if !allows(MODE_GSM) {
-                    sel.remove("gsm");
-                }
-                if !allows(MODE_UMTS) {
-                    sel.remove("umts");
-                }
-                if !allows(MODE_CDMA_1X | MODE_CDMA_EVDO) {
-                    sel.remove("cdma");
-                }
+                decode_gw_cdma_mask_filtered(
+                    mask,
+                    allows(MODE_GSM),
+                    allows(MODE_UMTS),
+                    allows(MODE_CDMA_1X | MODE_CDMA_EVDO),
+                    &mut sel,
+                );
             }
-            0x15 if val.len() >= 8 && allows(MODE_LTE) => {
+            0x15 if !has_ext_lte && val.len() >= 8 && allows(MODE_LTE) => {
                 let mask = u64::from_le_bytes(val[..8].try_into().expect("8 bytes"));
                 let mut lte = decode_u64_band_words(&[mask], "b");
                 merge_keys(&mut sel, "lte", &mut lte);
@@ -270,7 +292,7 @@ pub fn decode_nas_sys_sel_pref(tlvs: &[(u8, Vec<u8>)]) -> BandSelection {
             _ => {}
         }
     }
-    sel
+    Ok(sel)
 }
 
 pub fn encode_nas_set_sys_sel_pref(
@@ -389,7 +411,7 @@ pub fn encode_nas_set_sys_sel_pref(
             other => sim_tlvs.push((other, v.clone())),
         }
     }
-    let decoded = decode_nas_sys_sel_pref(&sim_tlvs);
+    let decoded = decode_nas_sys_sel_pref(&sim_tlvs)?;
     verify_roundtrip(selection, &decoded)?;
 
     Ok(tlvs)
@@ -455,8 +477,24 @@ fn map_qmi_rf_band(radio_if: u8, active_band: u16) -> Option<(&'static str, Stri
 }
 
 fn decode_gw_cdma_mask(mask: u64, sel: &mut BandSelection) {
+    decode_gw_cdma_mask_filtered(mask, true, true, true, sel);
+}
+
+fn decode_gw_cdma_mask_filtered(
+    mask: u64,
+    allow_gsm: bool,
+    allow_umts: bool,
+    allow_cdma: bool,
+    sel: &mut BandSelection,
+) {
     for &(bit, rat, key) in QMI_GW_CDMA_BITS {
-        if (mask & (1u64 << bit)) != 0 {
+        let allowed = match rat {
+            "gsm" => allow_gsm,
+            "umts" => allow_umts,
+            "cdma" => allow_cdma,
+            _ => false,
+        };
+        if allowed && (mask & (1u64 << bit)) != 0 {
             let list = sel.entry(rat.to_string()).or_default();
             if !list.iter().any(|k| k == key) {
                 list.push(key.to_string());
@@ -701,7 +739,7 @@ impl ModemBackend for QualcommBackend {
         let cap_tlvs = t.transact(QMI_SVC_DMS, QMI_DMS_GET_BAND_CAP, &[])?;
         let cur_tlvs = t.transact(QMI_SVC_NAS, QMI_NAS_GET_SYS_SEL_PREF, &[])?;
         let supported = decode_dms_capabilities(&cap_tlvs)?;
-        let enabled = decode_nas_sys_sel_pref(&cur_tlvs);
+        let enabled = decode_nas_sys_sel_pref(&cur_tlvs)?;
         Ok(Self::build_snapshot(slot, &tname, &supported, &enabled))
     }
 
@@ -1218,6 +1256,7 @@ mod tests {
                     (0x10, (1u64 << 2).to_le_bytes().to_vec()),
                 ]),
                 (QMI_SVC_NAS, QMI_NAS_GET_SYS_SEL_PREF) => Ok(vec![
+                    (0x11, (MODE_UMTS | MODE_LTE).to_le_bytes().to_vec()),
                     (0x12, (1u64 << 22).to_le_bytes().to_vec()),
                     (0x15, (1u64 << 2).to_le_bytes().to_vec()),
                 ]),
@@ -1261,7 +1300,7 @@ mod tests {
             (0x2C, nr_words.clone()),
             (0x2D, nr_words),
         ];
-        let decoded = decode_nas_sys_sel_pref(&tlvs);
+        let decoded = decode_nas_sys_sel_pref(&tlvs).expect("valid nas tlvs");
         assert!(!decoded.contains_key("gsm"));
         assert!(!decoded.contains_key("cdma"));
         assert!(!decoded.contains_key("tdscdma"));
@@ -1270,19 +1309,74 @@ mod tests {
         assert_eq!(decoded.get("umts").unwrap(), &vec!["b1"]);
         assert_eq!(decoded.get("lte").unwrap(), &vec!["b3"]);
 
-        // Without TLV 0x11, falls back to band masks while still honoring nr_mode == 0x03
-        let fallback_tlvs = vec![
+        // Missing or truncated TLV 0x11 must fail closed instead of enabling stale band masks.
+        let missing_mode_pref = vec![
             (0x12, (1u64 << 7).to_le_bytes().to_vec()),
             (0x15, (1u64 << 2).to_le_bytes().to_vec()),
-            (0x2B, vec![0x03]),
-            (0x2C, write_u64_words(&[1u64, 0, 0, 0, 0, 0, 0, 0])),
-            (0x2D, write_u64_words(&[1u64, 0, 0, 0, 0, 0, 0, 0])),
         ];
-        let fallback = decode_nas_sys_sel_pref(&fallback_tlvs);
-        assert_eq!(fallback.get("gsm").unwrap(), &vec!["dcs_1800"]);
-        assert_eq!(fallback.get("lte").unwrap(), &vec!["b3"]);
-        assert!(!fallback.contains_key("nr_sa"));
-        assert!(!fallback.contains_key("nr_nsa"));
+        assert_eq!(
+            decode_nas_sys_sel_pref(&missing_mode_pref).unwrap_err().code,
+            ErrorCode::ProtocolError
+        );
+        let truncated_mode_pref = vec![
+            (0x11, vec![0x10]),
+            (0x15, (1u64 << 2).to_le_bytes().to_vec()),
+        ];
+        assert_eq!(
+            decode_nas_sys_sel_pref(&truncated_mode_pref)
+                .unwrap_err()
+                .code,
+            ErrorCode::ProtocolError
+        );
+
+        // Malformed or unknown bits in TLV 0x2B must fail closed.
+        for bad_nr_mode in [vec![], vec![0x04]] {
+            let bad_tlvs = vec![
+                (0x11, MODE_LTE.to_le_bytes().to_vec()),
+                (0x2B, bad_nr_mode),
+            ];
+            assert_eq!(
+                decode_nas_sys_sel_pref(&bad_tlvs).unwrap_err().code,
+                ErrorCode::ProtocolError
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_gsm_stays_disabled_across_decode_and_lte_reencode() {
+        let tlvs = vec![
+            (0x11, MODE_LTE.to_le_bytes().to_vec()),
+            (0x12, ((1u64 << 7) | (1u64 << 8)).to_le_bytes().to_vec()),
+            (0x15, (1u64 << 2).to_le_bytes().to_vec()),
+        ];
+        let decoded = decode_nas_sys_sel_pref(&tlvs).expect("decoded");
+        assert!(!decoded.contains_key("gsm"));
+        assert_eq!(decoded.get("lte").unwrap(), &vec!["b3"]);
+
+        let encoded = encode_nas_set_sys_sel_pref(&decoded, false).expect("encoded");
+        let (_, mode_pref) = encoded.iter().find(|(t, _)| *t == 0x11).unwrap();
+        let mode_val = u16::from_le_bytes([mode_pref[0], mode_pref[1]]);
+        assert_eq!(mode_val & MODE_GSM, 0);
+        assert!(!encoded.iter().any(|(t, _)| *t == 0x12));
+    }
+
+    #[test]
+    fn extended_lte_0x24_overrides_stale_legacy_0x15_regardless_of_order() {
+        let ext_words = write_u64_words(&[1u64 << 2, 0, 0, 0]); // only B3
+        let legacy_mask = ((1u64 << 0) | (1u64 << 2)).to_le_bytes().to_vec(); // stale B1 + B3
+        let mode = (0x11, MODE_LTE.to_le_bytes().to_vec());
+
+        let order_a = vec![
+            mode.clone(),
+            (0x15, legacy_mask.clone()),
+            (0x24, ext_words.clone()),
+        ];
+        let order_b = vec![mode, (0x24, ext_words), (0x15, legacy_mask)];
+
+        for tlvs in [order_a, order_b] {
+            let decoded = decode_nas_sys_sel_pref(&tlvs).expect("decoded");
+            assert_eq!(decoded.get("lte").unwrap(), &vec!["b3"]);
+        }
     }
 
     struct FailingBindQmi {

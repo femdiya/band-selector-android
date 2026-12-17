@@ -39,6 +39,8 @@ pub enum Command {
         slot: u8,
         snapshot: BandSelection,
         #[serde(default)]
+        raw_restore_cmd: Option<String>,
+        #[serde(default)]
         persistent: bool,
         #[serde(default)]
         dry_run: bool,
@@ -341,6 +343,49 @@ mod tests {
                 assert!(dry_run);
                 assert!(!stock_snapshot_verified);
                 assert_eq!(selection.get("lte").unwrap(), &vec!["b3", "b7"]);
+            }
+            _ => panic!("wrong command variant"),
+        }
+    }
+
+    #[test]
+    fn deserializes_reset_stock_with_and_without_raw_restore_cmd() {
+        let without_raw = r#"{"id":8,"op":"reset_stock","slot":0,"snapshot":{"lte":["b3"]}}"#;
+        let req1: Request = serde_json::from_str(without_raw).expect("valid reset_stock");
+        match req1.cmd {
+            Command::ResetStock {
+                slot,
+                snapshot,
+                raw_restore_cmd,
+                persistent,
+                dry_run,
+            } => {
+                assert_eq!(slot, 0);
+                assert_eq!(snapshot.get("lte").unwrap(), &vec!["b3"]);
+                assert!(raw_restore_cmd.is_none());
+                assert!(!persistent);
+                assert!(!dry_run);
+            }
+            _ => panic!("wrong command variant"),
+        }
+
+        let with_raw = r#"{"id":9,"op":"reset_stock","slot":1,"snapshot":{"lte":["b3"]},"raw_restore_cmd":"AT+EPBSEH=\"0000009A\",\"00000093\",\"00000004\",\"00000000\"","persistent":true,"dry_run":false}"#;
+        let req2: Request = serde_json::from_str(with_raw).expect("valid reset_stock with raw");
+        match req2.cmd {
+            Command::ResetStock {
+                slot,
+                raw_restore_cmd,
+                persistent,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(slot, 1);
+                assert_eq!(
+                    raw_restore_cmd.as_deref(),
+                    Some(r#"AT+EPBSEH="0000009A","00000093","00000004","00000000""#)
+                );
+                assert!(persistent);
+                assert!(!dry_run);
             }
             _ => panic!("wrong command variant"),
         }

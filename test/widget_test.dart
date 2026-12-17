@@ -118,7 +118,7 @@ void main() {
     await refreshFuture;
     await tester.pumpAndSettle();
 
-    // Failing switch to SIM 2 keeps selector visible so user can tap back to SIM 1.
+    // Failing switch to SIM 2 keeps SIM 1 state intact and displays error banner.
     backend.customGetBands = (slot) async {
       if (slot == 1) {
         throw const DaemonException(
@@ -134,12 +134,47 @@ void main() {
 
     expect(find.text('SIM 2 unavailable'), findsOneWidget);
     expect(find.text('SIM 1 (Carrier A)'), findsOneWidget);
-    expect(ctrl.snapshot, isNull);
-
-    await tester.tap(find.text('SIM 1 (Carrier A)'));
-    await tester.pumpAndSettle();
+    expect(ctrl.selectedSlot, 0);
     expect(ctrl.snapshot?.slot, 0);
     expect(find.text('Live: B3'), findsOneWidget);
+
+    backend.customGetBands = null;
+    await tester.tap(find.text('SIM 2 (Carrier B)'));
+    await tester.pumpAndSettle();
+    expect(ctrl.selectedSlot, 1);
+    expect(ctrl.snapshot?.slot, 1);
+  });
+
+  testWidgets('Reset to Stock menu item is disabled without valid stock snapshot', (
+    WidgetTester tester,
+  ) async {
+    final logs = LogStore();
+    final backend = FakeBandBackend(deviceId: '');
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: _MemoryStockSnapshotStore(),
+    );
+    addTearDown(() {
+      ctrl.dispose();
+      backend.dispose();
+    });
+
+    await ctrl.initialize();
+    expect(ctrl.hasValidStockSnapshot, isFalse);
+
+    await tester.pumpWidget(BandSelectorApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.more_vert));
+    await tester.pumpAndSettle();
+    final resetItem = tester.widget<PopupMenuItem<String>>(
+      find.ancestor(
+        of: find.text('Reset to Stock'),
+        matching: find.byType(PopupMenuItem<String>),
+      ),
+    );
+    expect(resetItem.enabled, isFalse);
   });
 }
 
@@ -147,8 +182,14 @@ class _MemoryStockSnapshotStore extends StockSnapshotStore {
   final Map<String, StockSnapshot> _store = {};
 
   @override
-  Future<StockSnapshot?> load(int slot, {required String backend}) async {
-    return _store['$backend:$slot'];
+  Future<StockSnapshot?> load(
+    int slot, {
+    required String backend,
+    required String deviceId,
+  }) async {
+    final loaded = _store['$backend:$slot'];
+    if (loaded == null || loaded.deviceId != deviceId) return null;
+    return loaded;
   }
 
   @override
