@@ -1315,7 +1315,9 @@ mod tests {
             (0x15, (1u64 << 2).to_le_bytes().to_vec()),
         ];
         assert_eq!(
-            decode_nas_sys_sel_pref(&missing_mode_pref).unwrap_err().code,
+            decode_nas_sys_sel_pref(&missing_mode_pref)
+                .unwrap_err()
+                .code,
             ErrorCode::ProtocolError
         );
         let truncated_mode_pref = vec![
@@ -1331,10 +1333,7 @@ mod tests {
 
         // Malformed or unknown bits in TLV 0x2B must fail closed.
         for bad_nr_mode in [vec![], vec![0x04]] {
-            let bad_tlvs = vec![
-                (0x11, MODE_LTE.to_le_bytes().to_vec()),
-                (0x2B, bad_nr_mode),
-            ];
+            let bad_tlvs = vec![(0x11, MODE_LTE.to_le_bytes().to_vec()), (0x2B, bad_nr_mode)];
             assert_eq!(
                 decode_nas_sys_sel_pref(&bad_tlvs).unwrap_err().code,
                 ErrorCode::ProtocolError

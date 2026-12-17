@@ -156,7 +156,8 @@ fn decode_gsm_words(words: &[u32]) -> Vec<String> {
                 continue;
             }
             let global_bit = chunk_idx * 32 + bit as usize;
-            if let Some((_, canonical)) = MTK_GSM_BITS.iter().find(|(b, _)| *b as usize == global_bit)
+            if let Some((_, canonical)) =
+                MTK_GSM_BITS.iter().find(|(b, _)| *b as usize == global_bit)
             {
                 keys.push((*canonical).to_string());
             } else {
@@ -287,10 +288,7 @@ pub fn parse_epbse_set_command(cmd: &str) -> Result<EpbseMasks, BackendError> {
         ));
     }
     let rest = trimmed.strip_prefix("AT+EPBSE=").ok_or_else(|| {
-        BackendError::new(
-            ErrorCode::ProtocolError,
-            "Invalid AT+EPBSE command prefix.",
-        )
+        BackendError::new(ErrorCode::ProtocolError, "Invalid AT+EPBSE command prefix.")
     })?;
     let parts: Vec<&str> = rest.split(',').collect();
     if parts.len() != 4 {
@@ -411,10 +409,7 @@ pub fn decode_epbse_selection(masks: &EpbseMasks) -> BandSelection {
 }
 
 pub fn encode_epbse_selection(selection: &BandSelection) -> Result<EpbseMasks, BackendError> {
-    let gsm_words = encode_gsm_words(
-        selection.get("gsm").map(Vec::as_slice).unwrap_or(&[]),
-        1,
-    )?;
+    let gsm_words = encode_gsm_words(selection.get("gsm").map(Vec::as_slice).unwrap_or(&[]), 1)?;
     let umts_words = encode_sequential_chunks(
         selection.get("umts").map(Vec::as_slice).unwrap_or(&[]),
         "b",
@@ -921,7 +916,9 @@ impl ModemBackend for MediaTekBackend {
                 if let Some(gsm_fam) = reset_families.iter_mut().find(|f| f.rat == "gsm") {
                     for key in gsm_ext_keys {
                         if !gsm_fam.bands.iter().any(|b| b.key == key) {
-                            gsm_fam.bands.push(make_band_entry("gsm", &key, true, false));
+                            gsm_fam
+                                .bands
+                                .push(make_band_entry("gsm", &key, true, false));
                         }
                     }
                 } else {
@@ -1652,7 +1649,8 @@ mod tests {
     fn preserves_active_gsm_bits_omitted_from_capabilities_in_get_and_set() {
         let cap = "+EPBSEH: \"0000009A\",\"00000001\",\"00000005\",\"00000000\"".to_string();
         let cur = "+EPBSEH: \"0001009A\",\"00000001\",\"00000005\",\"00000000\"".to_string();
-        let after_write = "+EPBSEH: \"0001009A\",\"00000001\",\"00000004\",\"00000000\"".to_string();
+        let after_write =
+            "+EPBSEH: \"0001009A\",\"00000001\",\"00000004\",\"00000000\"".to_string();
         let fake = FakeAt::new(vec![
             Ok(vec![cap.clone(), "OK".to_string()]),
             Ok(vec![cur.clone(), "OK".to_string()]),
@@ -1665,7 +1663,10 @@ mod tests {
         let mut backend = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake));
         let snap = backend.get_bands(0).expect("get_bands");
         let gsm_fam = snap.families.iter().find(|f| f.rat == "gsm").unwrap();
-        assert!(gsm_fam.bands.iter().any(|b| b.key == "gsm_bit_16" && b.enabled));
+        assert!(gsm_fam
+            .bands
+            .iter()
+            .any(|b| b.key == "gsm_bit_16" && b.enabled));
 
         let mut next_sel = BandSelection::new();
         next_sel.insert(
