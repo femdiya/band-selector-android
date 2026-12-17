@@ -45,7 +45,7 @@ jobs:
 
       - name: Setup Android SDK
         if: matrix.language == 'java-kotlin'
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Setup Flutter
         if: matrix.language == 'java-kotlin'
