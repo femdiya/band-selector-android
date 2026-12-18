@@ -15,8 +15,6 @@ class LogScreen extends StatefulWidget {
 
 class _LogScreenState extends State<LogScreen> {
   LogViewMode _mode = LogViewMode.info;
-  String _query = '';
-  bool _autoScroll = true;
   final ScrollController _scrollController = ScrollController();
 
   @override
@@ -25,22 +23,47 @@ class _LogScreenState extends State<LogScreen> {
     super.dispose();
   }
 
+  void _jumpToBottom() {
+    if (!_scrollController.hasClients) return;
+    _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+  }
+
+  Future<void> _confirmAndClearLogs(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Clear All Logs?'),
+        content: const Text(
+          'This permanently erases all visible logs and saved previous-session log files.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Clear'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await widget.controller.logs.clear();
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Logs cleared.')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final logs = widget.controller.logs;
     return AnimatedBuilder(
       animation: logs,
       builder: (context, _) {
-        final entries = logs.entriesFor(_mode, query: _query);
-        if (_autoScroll && _scrollController.hasClients) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (_scrollController.hasClients) {
-              _scrollController.jumpTo(
-                _scrollController.position.maxScrollExtent,
-              );
-            }
-          });
-        }
+        final entries = logs.entriesFor(_mode);
 
         return Column(
           children: [
@@ -48,15 +71,16 @@ class _LogScreenState extends State<LogScreen> {
               title: const Text('Logs'),
               actions: [
                 IconButton(
-                  tooltip: _autoScroll
-                      ? 'Auto-scroll enabled'
-                      : 'Auto-scroll paused',
-                  icon: Icon(
-                    _autoScroll
-                        ? Icons.vertical_align_bottom
-                        : Icons.pause_circle_outline,
-                  ),
-                  onPressed: () => setState(() => _autoScroll = !_autoScroll),
+                  tooltip: 'Jump to bottom',
+                  icon: const Icon(Icons.arrow_downward),
+                  onPressed: entries.isEmpty ? null : _jumpToBottom,
+                ),
+                IconButton(
+                  tooltip: 'Clear logs',
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: logs.totalCount == 0
+                      ? null
+                      : () => _confirmAndClearLogs(context),
                 ),
                 Padding(
                   padding: const EdgeInsets.only(right: 8),
@@ -70,43 +94,31 @@ class _LogScreenState extends State<LogScreen> {
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SegmentedButton<LogViewMode>(
-                    segments: [
-                      const ButtonSegment(
-                        value: LogViewMode.info,
-                        label: Text('INFO'),
-                      ),
-                      ButtonSegment(
-                        value: LogViewMode.debug,
-                        label: Text('DEBUG (${logs.debugCount})'),
-                      ),
-                    ],
-                    selected: {_mode},
-                    onSelectionChanged: (sel) {
-                      if (sel.isNotEmpty) {
-                        setState(() => _mode = sel.first);
-                      }
-                    },
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    decoration: const InputDecoration(
-                      prefixIcon: Icon(Icons.search),
-                      hintText: 'Filter logs (band, AT, error, source...)',
-                      isDense: true,
-                      border: OutlineInputBorder(),
+              child: SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<LogViewMode>(
+                  segments: const [
+                    ButtonSegment(
+                      value: LogViewMode.info,
+                      label: Text('INFO'),
                     ),
-                    onChanged: (v) => setState(() => _query = v),
-                  ),
-                ],
+                    ButtonSegment(
+                      value: LogViewMode.debug,
+                      label: Text('DEBUG'),
+                    ),
+                  ],
+                  selected: {_mode},
+                  onSelectionChanged: (sel) {
+                    if (sel.isNotEmpty) {
+                      setState(() => _mode = sel.first);
+                    }
+                  },
+                ),
               ),
             ),
             Expanded(
               child: entries.isEmpty
-                  ? const Center(child: Text('No log entries match filter.'))
+                  ? const Center(child: Text('No log entries yet.'))
                   : ListView.separated(
                       controller: _scrollController,
                       padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use crate::backend::{
-    collect_live_rf_from_dumpsys, current_uid, probe_device_nodes, BackendError, ModemBackend,
+    build_diagnostics_report, collect_live_rf_from_dumpsys, BackendError, ModemBackend,
 };
 use crate::protocol::{
-    BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, LiveRfResult, PersistenceKind,
-    ProbeInfo,
+    emit_log, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, LiveRfResult, LogLevel,
+    PersistenceKind, ProbeInfo,
 };
 use crate::safety::{classify_io_error, read_selinux_context};
 
@@ -71,6 +71,20 @@ impl ModemBackend for TensorBackend {
     }
 
     fn get_bands(&mut self, _slot: u8) -> Result<BandsSnapshot, BackendError> {
+        let mut f = BTreeMap::new();
+        f.insert(
+            "allowlisted_baseband".into(),
+            self.is_allowlisted_baseband().to_string(),
+        );
+        if let Some(bb) = self.props.get("gsm.version.baseband") {
+            f.insert("baseband".into(), bb.clone());
+        }
+        emit_log(
+            LogLevel::Debug,
+            "bandd.tensor",
+            "Checking Tensor /dev/umts_router and baseband allowlist",
+            Some(f),
+        );
         self.verify_umts_router()?;
         Err(BackendError::new(
             ErrorCode::ReadOnlyTelemetryOnly,
@@ -113,11 +127,6 @@ impl ModemBackend for TensorBackend {
     }
 
     fn diagnostics(&mut self) -> Result<DiagnosticsReport, BackendError> {
-        Ok(DiagnosticsReport {
-            probe: self.probe(),
-            uid: current_uid(),
-            props: self.props.clone(),
-            nodes: probe_device_nodes(),
-        })
+        Ok(build_diagnostics_report(self.probe(), &self.props))
     }
 }

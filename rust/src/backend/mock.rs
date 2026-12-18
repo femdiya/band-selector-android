@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::backend::mediatek::encode_epbseh_selection;
-use crate::backend::{BackendError, ModemBackend};
+use crate::backend::{current_pid, BackendError, ModemBackend};
 use crate::catalog::{make_band_entry, rat_label};
 use crate::protocol::{
-    BandEntry, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, LiveChannelBand,
-    LiveRfResult, PersistenceKind, ProbeInfo, RatFamilyState,
+    emit_log, BandEntry, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode,
+    LiveChannelBand, LiveRfResult, LogLevel, PersistenceKind, ProbeInfo, RatFamilyState,
 };
 use crate::safety::validate_write;
 
@@ -184,6 +184,16 @@ impl ModemBackend for MockBackend {
                 next.insert(rat.clone(), filtered);
             }
         }
+        let mut f = BTreeMap::new();
+        f.insert("slot".into(), slot.to_string());
+        f.insert("dry_run".into(), dry_run.to_string());
+        f.insert("is_reset".into(), is_reset.to_string());
+        emit_log(
+            LogLevel::Debug,
+            "bandd.mock",
+            "Mock backend applying band selection",
+            Some(f),
+        );
         self.enabled_by_slot[idx] = next;
         Ok(self.build_snapshot(slot))
     }
@@ -197,6 +207,11 @@ impl ModemBackend for MockBackend {
                     code: "n78".into(),
                     role: "primary".into(),
                     arfcn: Some(633984),
+                    pci: Some(42),
+                    bandwidth_khz: Some(100000),
+                    rsrp_dbm: Some(-86),
+                    rsrq_db: Some(-9),
+                    sinr_db: Some(19),
                 },
                 LiveChannelBand {
                     rat: "lte".into(),
@@ -204,6 +219,11 @@ impl ModemBackend for MockBackend {
                     code: "B3".into(),
                     role: "primary".into(),
                     arfcn: Some(1300),
+                    pci: Some(117),
+                    bandwidth_khz: Some(20000),
+                    rsrp_dbm: Some(-92),
+                    rsrq_db: Some(-11),
+                    sinr_db: Some(14),
                 },
                 LiveChannelBand {
                     rat: "lte".into(),
@@ -211,6 +231,11 @@ impl ModemBackend for MockBackend {
                     code: "B7".into(),
                     role: "ca_secondary".into(),
                     arfcn: Some(3050),
+                    pci: Some(117),
+                    bandwidth_khz: Some(20000),
+                    rsrp_dbm: Some(-95),
+                    rsrq_db: Some(-12),
+                    sinr_db: Some(11),
                 },
             ],
             _ => vec![
@@ -220,6 +245,11 @@ impl ModemBackend for MockBackend {
                     code: "B1".into(),
                     role: "primary".into(),
                     arfcn: Some(100),
+                    pci: Some(204),
+                    bandwidth_khz: Some(15000),
+                    rsrp_dbm: Some(-97),
+                    rsrq_db: Some(-10),
+                    sinr_db: Some(12),
                 },
                 LiveChannelBand {
                     rat: "lte".into(),
@@ -227,6 +257,11 @@ impl ModemBackend for MockBackend {
                     code: "B20".into(),
                     role: "ca_secondary".into(),
                     arfcn: Some(6300),
+                    pci: Some(204),
+                    bandwidth_khz: Some(10000),
+                    rsrp_dbm: Some(-94),
+                    rsrq_db: Some(-11),
+                    sinr_db: Some(9),
                 },
             ],
         };
@@ -240,11 +275,25 @@ impl ModemBackend for MockBackend {
     fn diagnostics(&mut self) -> Result<DiagnosticsReport, BackendError> {
         let mut props = BTreeMap::new();
         props.insert("ro.product.model".into(), "Mock Device".into());
+        props.insert("ro.build.version.release".into(), "15".into());
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "/dev/socket/rild-atci".into(),
+            "sock mode=0660 owner=1001:1001 ctx=u:object_r:rild_atci_socket:s0".into(),
+        );
+        let mut modem_processes = BTreeMap::new();
+        modem_processes.insert("1234".into(), "mtkfusionrild".into());
         Ok(DiagnosticsReport {
             probe: self.probe(),
             uid: 0,
+            gid: 0,
+            pid: current_pid(),
+            selinux_enforce: "enforcing".into(),
+            kernel_version: Some("Linux mock 6.1.75 #1 SMP PREEMPT".into()),
             props,
-            nodes: BTreeMap::new(),
+            nodes,
+            modem_processes,
+            radio_services: vec!["android.hardware.radio.network.IRadioNetwork/slot1".into()],
         })
     }
 }

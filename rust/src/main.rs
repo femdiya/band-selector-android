@@ -6,10 +6,27 @@ mod safety;
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
+use std::time::Instant;
 
 use backend::mediatek::{build_oem_epbseh_set_command, parse_oem_epbseh_pair};
-use backend::{create_backend, BackendError, ModemBackend};
+use backend::{
+    create_backend, current_gid, current_pid, current_uid, read_kernel_version,
+    read_selinux_enforce, BackendError, ModemBackend,
+};
 use protocol::{emit_log, Command, ErrorCode, ErrorPayload, LogLevel, Request, Response};
+
+fn op_name(cmd: &Command) -> &'static str {
+    match cmd {
+        Command::Probe => "probe",
+        Command::GetBands { .. } => "get_bands",
+        Command::SetBands { .. } => "set_bands",
+        Command::ResetStock { .. } => "reset_stock",
+        Command::LiveRf { .. } => "live_rf",
+        Command::Diagnostics => "diagnostics",
+        Command::ParseOemAt { .. } => "parse_oem_at",
+        Command::BuildOemAtSet { .. } => "build_oem_at_set",
+    }
+}
 
 fn parse_mock_arg(args: &[String]) -> Option<String> {
     let mut iter = args.iter().skip(1);
@@ -120,10 +137,17 @@ fn main() {
     );
 
     let mut dbg_fields = BTreeMap::new();
+    dbg_fields.insert("pid".into(), current_pid().to_string());
+    dbg_fields.insert("uid".into(), current_uid().to_string());
+    dbg_fields.insert("gid".into(), current_gid().to_string());
+    dbg_fields.insert("selinux_enforce".into(), read_selinux_enforce());
     dbg_fields.insert("transport".into(), probe.transport.clone());
     dbg_fields.insert("selinux".into(), probe.selinux_context.clone());
     if let Some(bb) = &probe.baseband_version {
         dbg_fields.insert("baseband".into(), bb.clone());
+    }
+    if let Some(kernel) = read_kernel_version() {
+        dbg_fields.insert("kernel".into(), kernel.chars().take(120).collect());
     }
     emit_log(
         LogLevel::Debug,
@@ -145,7 +169,25 @@ fn main() {
             continue;
         }
         let resp = match serde_json::from_str::<Request>(trimmed) {
-            Ok(req) => dispatch(backend.as_mut(), req),
+            Ok(req) => {
+                let op = op_name(&req.cmd);
+                let id = req.id;
+                let started = Instant::now();
+                let resp = dispatch(backend.as_mut(), req);
+                let elapsed_ms = started.elapsed().as_millis();
+                let mut f = BTreeMap::new();
+                f.insert("op".into(), op.to_string());
+                f.insert("id".into(), id.to_string());
+                f.insert("ok".into(), resp.ok.to_string());
+                f.insert("elapsed_ms".into(), elapsed_ms.to_string());
+                if let Some(err) = &resp.error {
+                    if let Ok(code_json) = serde_json::to_string(&err.code) {
+                        f.insert("error_code".into(), code_json.trim_matches('"').to_string());
+                    }
+                }
+                emit_log(LogLevel::Debug, "bandd.rpc", "RPC completed", Some(f));
+                resp
+            }
             Err(e) => Response::failure(
                 0,
                 BackendError::new(

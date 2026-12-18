@@ -12,12 +12,21 @@ import 'package:material_ui/material_ui.dart';
 import 'band_controller_test.dart';
 
 void main() {
-  testWidgets('Bands tab Select/Deselect All and Log tab INFO/DEBUG toggle work', (
+  testWidgets('Bands tab Select/Deselect All and Log tab persistence, INFO/DEBUG toggle, Jump, and Clear work', (
     WidgetTester tester,
   ) async {
     final tmp = Directory.systemTemp.createTempSync('band_widget_test_');
-    final logs = LogStore();
-    logs.debug('bandd.test', 'Silent background DEBUG trace');
+    final logsDir = Directory('${tmp.path}${Platform.pathSeparator}logs')
+      ..createSync(recursive: true);
+    File('${logsDir.path}${Platform.pathSeparator}band_selector_current.log').writeAsStringSync(
+      '2026-12-17T10:00:00.000Z [INFO] [prev] Restored prior session log\n',
+    );
+
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    await tester.runAsync(() => logs.init());
 
     final backend = FakeBandBackend();
     final ctrl = BandController(
@@ -28,10 +37,16 @@ void main() {
     addTearDown(() {
       ctrl.dispose();
       backend.dispose();
-      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      try {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      } catch (_) {}
     });
 
-    await tester.runAsync(() => ctrl.initialize());
+    await tester.runAsync(() async {
+      await ctrl.initialize();
+      logs.debug('bandd.test', 'Silent background DEBUG trace');
+      await logs.flush();
+    });
 
     await tester.pumpWidget(BandSelectorApp(controller: ctrl));
     await tester.pumpAndSettle();
@@ -51,16 +66,37 @@ void main() {
     await tester.pump();
     expect(find.text('3 / 3 enabled'), findsOneWidget);
 
-    // Switch to Log tab -> INFO shown by default, DEBUG hidden until toggled
+    // Switch to Log tab -> search bar & autoscroll gone, prior session log visible, INFO default
     await tester.tap(find.byIcon(Icons.receipt_long_outlined));
     await tester.pumpAndSettle();
 
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byTooltip('Auto-scroll enabled'), findsNothing);
+    expect(find.byTooltip('Jump to bottom'), findsOneWidget);
+    expect(find.byTooltip('Clear logs'), findsOneWidget);
+    expect(find.textContaining('Restored prior session log'), findsOneWidget);
     expect(find.textContaining('Silent background DEBUG trace'), findsNothing);
-    await tester.tap(find.textContaining('DEBUG ('));
+    expect(find.textContaining('DEBUG ('), findsNothing);
+
+    final pillFinder = find.byType(SegmentedButton<LogViewMode>);
+    final widthBefore = tester.getSize(pillFinder).width;
+
+    await tester.tap(find.text('DEBUG'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'Silent background');
+    expect(tester.getSize(pillFinder).width, widthBefore);
+    await tester.tap(find.byTooltip('Jump to bottom'));
     await tester.pumpAndSettle();
     expect(find.textContaining('Silent background DEBUG trace'), findsOneWidget);
+
+    // Clear logs with confirmation dialog
+    await tester.tap(find.byTooltip('Clear logs'));
+    await tester.pumpAndSettle();
+    expect(find.text('Clear All Logs?'), findsOneWidget);
+    await tester.tap(find.text('Clear'));
+    await tester.pump();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pumpAndSettle();
+    expect(find.text('No log entries yet.'), findsOneWidget);
   });
 
   testWidgets('Dual SIM selector disables while busy and stays visible on failed slot switch', (
@@ -175,6 +211,7 @@ void main() {
       ),
     );
     expect(resetItem.enabled, isFalse);
+    expect(find.text('Copy Diagnostics'), findsNothing);
   });
 }
 

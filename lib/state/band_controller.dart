@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../models/band_models.dart';
 import '../services/daemon_client.dart';
 import '../services/log_store.dart';
+import '../services/pii_redactor.dart';
 import '../services/stock_snapshot_store.dart';
 
 class BandController extends ChangeNotifier {
@@ -29,6 +30,8 @@ class BandController extends ChangeNotifier {
   bool _rootGranted = false;
   String _rootManager = 'unknown';
   String _selinuxContext = 'unknown';
+  String _selinuxEnforce = 'unknown';
+  String _rootIdLine = 'unknown';
   String? _deviceId;
   String? _activeMockProfile;
   String? _lastError;
@@ -39,6 +42,10 @@ class BandController extends ChangeNotifier {
   StockSnapshot? _stockSnapshot;
   List<SimSlotInfo> _simSlots = const [];
   List<LiveChannelBand> _liveChannels = const [];
+  Map<String, dynamic> _envInfo = const {};
+  Map<String, dynamic> _telephonyEnv = const {};
+  Map<String, dynamic> _daemonDiagnostics = const {};
+  Map<String, dynamic> _mtkServiceProbe = const {};
   int _selectedSlot = 0;
 
   final Map<int, StockSnapshot> _mockStockSnapshots = {};
@@ -212,27 +219,44 @@ class BandController extends ChangeNotifier {
       _deviceId = null;
       _probe = null;
       _simSlots = const [];
+      _envInfo = const {};
+      _telephonyEnv = const {};
+      _daemonDiagnostics = const {};
+      _mtkServiceProbe = const {};
+      _selinuxEnforce = 'unknown';
+      _rootIdLine = 'unknown';
       _selectedSlot = 0;
       _mockStockSnapshots.clear();
       _clearSlotState();
       _safeNotify();
 
       try {
+        _envInfo = await _backend.environmentInfo();
+        if (!_isCurrentOp(epoch)) return;
+        _telephonyEnv = await _backend.telephonyEnvironment();
+        if (!_isCurrentOp(epoch)) return;
+        _simSlots = await _backend.getSimSlots();
+        if (!_isCurrentOp(epoch)) return;
+
         final status = await _backend.rootStatus();
         if (!_isCurrentOp(epoch)) return;
         _rootGranted = status['granted'] as bool? ?? false;
         _rootManager = status['manager'] as String? ?? 'none';
         _selinuxContext = status['selinux'] as String? ?? 'unknown';
+        _selinuxEnforce = status['selinuxEnforce'] as String? ?? 'unknown';
+        _rootIdLine = status['rootId'] as String? ?? 'unknown';
         final rawDeviceId = (status['deviceId'] as String?)?.trim();
         _deviceId = (rawDeviceId == null || rawDeviceId.isEmpty)
             ? null
             : rawDeviceId;
 
+        _emitEnvironmentDiagnostics();
+
         if (!_rootGranted && mockProfile == null) {
           _logs.warn(
             'controller',
             'Root (su) not granted; hardware band control unavailable',
-            {'selinux': _selinuxContext},
+            {'selinux': _selinuxContext, 'enforce': _selinuxEnforce},
           );
           _lastError =
               'Root access (su) is required for modem access. Grant su or open Demo Mock from the menu.';
@@ -243,15 +267,17 @@ class BandController extends ChangeNotifier {
         if (!_isCurrentOp(epoch)) return;
         final probe = await _backend.probe();
         if (!_isCurrentOp(epoch)) return;
-        final slots = await _backend.getSimSlots();
-        if (!_isCurrentOp(epoch)) return;
 
         _probe = probe;
-        _simSlots = slots;
         _logs.info('controller', 'Connected to ${probe.socFamily}', {
           'backend': probe.backend,
+          'tier': probe.tier.toString(),
           'transport': probe.transport,
+          'persistence': probe.persistence.name,
         });
+
+        await _collectAndLogDaemonDiagnostics(probe);
+        if (!_isCurrentOp(epoch)) return;
 
         const initialSlot = 0;
         final state = await _fetchValidatedSlotState(
@@ -262,7 +288,7 @@ class BandController extends ChangeNotifier {
         _commitSlotState(state);
       } on DaemonException catch (e) {
         _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
-        _logs.error('controller', 'Init failed (${e.code}): ${e.message}');
+        _logDaemonException('Init failed', e);
       } catch (e) {
         _lastError = e.toString();
         _logs.error('controller', 'Init failed: $e');
@@ -295,7 +321,7 @@ class BandController extends ChangeNotifier {
         _logs.info('controller', 'Switched active SIM slot to SIM ${slot + 1}');
       } on DaemonException catch (e) {
         _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
-        _logs.error('controller', 'Band refresh failed (${e.code}): ${e.message}');
+        _logDaemonException('Band refresh failed', e);
       } catch (e) {
         _lastError = e.toString();
         _logs.error('controller', 'Band refresh failed: $e');
@@ -316,7 +342,7 @@ class BandController extends ChangeNotifier {
         _commitSlotState(state);
       } on DaemonException catch (e) {
         _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
-        _logs.error('controller', 'Band refresh failed (${e.code}): ${e.message}');
+        _logDaemonException('Band refresh failed', e);
       } catch (e) {
         _lastError = e.toString();
         _logs.error('controller', 'Band refresh failed: $e');
@@ -342,9 +368,30 @@ class BandController extends ChangeNotifier {
     if (_isMockBackend(state.snapshot.backend)) {
       _mockStockSnapshots[state.slot] = state.stockSnapshot;
     }
+    final famSummary = state.snapshot.families
+        .map(
+          (f) =>
+              '${f.rat}:${f.bands.where((b) => b.enabled).length}/${f.bands.where((b) => b.supported).length}',
+        )
+        .join(',');
+    final liveSummary = state.liveChannels
+        .map((c) {
+          final parts = <String>[c.code];
+          if (c.arfcn != null) parts.add('arfcn=${c.arfcn}');
+          if (c.pci != null) parts.add('pci=${c.pci}');
+          if (c.bandwidthKhz != null) parts.add('bw=${c.bandwidthKhz}k');
+          if (c.rsrpDbm != null) parts.add('rsrp=${c.rsrpDbm}');
+          if (c.rsrqDb != null) parts.add('rsrq=${c.rsrqDb}');
+          if (c.sinrDb != null) parts.add('sinr=${c.sinrDb}');
+          return parts.join('/');
+        })
+        .join('; ');
     _logs.debug('controller', 'Loaded bands for slot ${state.slot}', {
-      'families': state.snapshot.families.length.toString(),
+      'families': famSummary,
       'live_channels': state.liveChannels.length.toString(),
+      if (liveSummary.isNotEmpty) 'live_rf': liveSummary,
+      'stock_verified': _isValidStockSnapshot(state.stockSnapshot, state.snapshot).toString(),
+      'has_raw_restore': (state.stockSnapshot.rawRestoreCmd != null).toString(),
     });
   }
 
@@ -542,7 +589,7 @@ class BandController extends ChangeNotifier {
         return true;
       } on DaemonException catch (e) {
         _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
-        _logs.error('controller', 'Apply failed (${e.code}): ${e.message}');
+        _logDaemonException('Apply failed', e);
         return false;
       } catch (e) {
         _lastError = e.toString();
@@ -615,7 +662,7 @@ class BandController extends ChangeNotifier {
         return true;
       } on DaemonException catch (e) {
         _lastError = e.hint != null ? '${e.message}\n${e.hint}' : e.message;
-        _logs.error('controller', 'Reset to Stock failed (${e.code}): ${e.message}');
+        _logDaemonException('Reset to Stock failed', e);
         return false;
       } catch (e) {
         _lastError = e.toString();
@@ -640,24 +687,354 @@ class BandController extends ChangeNotifier {
     }
   }
 
+  void _logDaemonException(String action, DaemonException e) {
+    _logs.error('controller', '$action (${e.code}): ${e.message}');
+    _logs.debug('controller.error', '$action details', {
+      'code': e.code,
+      if (e.hint != null) 'hint': e.hint!,
+      if (e.details != null && e.details!.isNotEmpty) 'details': e.details.toString(),
+    });
+  }
+
+  Map<String, dynamic> _asStringMap(Object? raw) {
+    if (raw is Map) {
+      return Map<String, dynamic>.from(raw);
+    }
+    return const {};
+  }
+
+  String _oemRomVersion(Map<String, dynamic> props) {
+    const candidates = [
+      'ro.mi.os.version.name',
+      'ro.miui.ui.version.name',
+      'ro.build.version.oneui',
+      'ro.build.version.oplusrom',
+      'ro.lineage.version',
+    ];
+    for (final key in candidates) {
+      final v = props[key]?.toString().trim();
+      if (v != null && v.isNotEmpty) {
+        final inc = props['ro.mi.os.version.incremental']?.toString().trim();
+        return inc != null && inc.isNotEmpty && key == 'ro.mi.os.version.name'
+            ? '$v ($inc)'
+            : '$v ($key)';
+      }
+    }
+    return 'stock/aosp';
+  }
+
+  void _emitEnvironmentDiagnostics() {
+    final env = _envInfo;
+    final props = _asStringMap(env['props']);
+    final perms = _asStringMap(env['grantedPermissions']);
+    final abis = (env['supportedAbis'] as List?)?.join(',') ?? 'unknown';
+    final primaryAbi = (env['supportedAbis'] as List?)?.firstOrNull?.toString() ?? 'unknown';
+    final manufacturer = env['manufacturer']?.toString() ?? 'unknown';
+    final model = env['model']?.toString() ?? _probe?.deviceModel ?? 'unknown';
+    final device = env['device']?.toString() ?? 'unknown';
+    final androidRel = env['androidRelease']?.toString() ?? 'unknown';
+    final sdkInt = env['sdkInt']?.toString() ?? 'unknown';
+    final secPatch = env['securityPatch']?.toString() ?? 'unknown';
+    final baseband = env['radioVersion']?.toString() ?? _probe?.basebandVersion ?? 'unknown';
+    final romVersion = _oemRomVersion(props);
+    final kernelSummary =
+        env['kernelRelease']?.toString() ??
+        env['kernelVersion']?.toString() ??
+        _daemonDiagnostics['kernel_version']?.toString() ??
+        'unknown';
+
+    _logs.info('env', 'Device & OS', {
+      'device': '$manufacturer $model ($device)',
+      'android': '$androidRel (API $sdkInt)',
+      'kernel': kernelSummary,
+      'rom': romVersion,
+      'patch': secPatch,
+      'abi': primaryAbi,
+      'baseband': baseband,
+    });
+
+    final versionName = env['versionName']?.toString() ?? 'unknown';
+    final versionCode = env['versionCode']?.toString() ?? '0';
+    final buildMode = kReleaseMode ? 'release' : (kProfileMode ? 'profile' : 'debug');
+    final hasPhonePerm =
+        perms['READ_PHONE_STATE'] ?? _telephonyEnv['hasReadPhoneState'] ?? false;
+    final hasLocPerm =
+        perms['ACCESS_FINE_LOCATION'] ?? _telephonyEnv['hasFineLocation'] ?? false;
+
+    _logs.info('env', 'App & Runtime', {
+      'version': '$versionName+$versionCode',
+      'mode': buildMode,
+      'target_sdk': '${env['targetSdk'] ?? 'unknown'}',
+      'read_phone_state': hasPhonePerm.toString(),
+      'fine_location': hasLocPerm.toString(),
+    });
+
+    _logs.info('env', 'Root & SELinux', {
+      'granted': _rootGranted.toString(),
+      'manager': _rootManager,
+      'enforce': _selinuxEnforce,
+      'app_ctx': env['appSelinuxContext']?.toString() ?? 'unknown',
+      'root_ctx': _selinuxContext,
+    });
+
+    final simSummary = _simSlots.isEmpty
+        ? 'none'
+        : _simSlots
+              .map(
+                (s) =>
+                    'SIM${s.slot + 1}:${s.mcc}-${s.mnc}(${s.carrierName.isNotEmpty ? s.carrierName : s.displayName})',
+              )
+              .join(';');
+
+    _logs.info('env', 'Telephony & SIM', {
+      'modems':
+          '${_telephonyEnv['activeModemCount'] ?? 'unknown'}/${_telephonyEnv['supportedModemCount'] ?? 'unknown'}',
+      'airplane': '${_telephonyEnv['airplaneModeOn'] ?? 'unknown'}',
+      'sims': _simSlots.length.toString(),
+      'carriers': simSummary,
+    });
+
+    _logs.debug('env.build', 'Build & ROM details', {
+      if (env['fingerprint'] != null) 'fingerprint': '${env['fingerprint']}',
+      if (env['buildDisplay'] != null) 'display': '${env['buildDisplay']}',
+      if (env['buildType'] != null) 'type': '${env['buildType']}',
+      if (env['buildTags'] != null) 'tags': '${env['buildTags']}',
+      if (env['incremental'] != null) 'incremental': '${env['incremental']}',
+      'abis': abis,
+      if (env['socManufacturer'] != null) 'soc_mfg': '${env['socManufacturer']}',
+      if (env['socModel'] != null) 'soc_model': '${env['socModel']}',
+      if (env['sku'] != null) 'sku': '${env['sku']}',
+      for (final k in const [
+        'ro.boot.slot_suffix',
+        'ro.boot.verifiedbootstate',
+        'ro.boot.flash.locked',
+        'ro.treble.enabled',
+        'ro.vndk.version',
+        'ro.board.platform',
+      ])
+        if (props[k] != null) k: '${props[k]}',
+    });
+
+    _logs.debug('env.hw', 'Kernel, CPU & System', {
+      if (env['kernelVersion'] != null) 'kernel': '${env['kernelVersion']}',
+      if (env['osArch'] != null) 'arch': '${env['osArch']}',
+      if (env['cpuCores'] != null) 'cores': '${env['cpuCores']}',
+      if (env['cpuHardware'] != null) 'cpu_hw': '${env['cpuHardware']}',
+      if (env['ramTotalMb'] != null)
+        'ram_mb': '${env['ramAvailMb'] ?? '?'}/${env['ramTotalMb']}',
+      if (env['lowMemory'] != null) 'low_mem': '${env['lowMemory']}',
+      if (env['storageTotalMb'] != null)
+        'storage_mb': '${env['storageAvailMb'] ?? '?'}/${env['storageTotalMb']}',
+      if (env['uptimeSeconds'] != null) 'uptime_s': '${env['uptimeSeconds']}',
+      if (env['batteryPct'] != null)
+        'battery':
+            '${env['batteryPct']}% (${env['batteryStatus'] ?? '?'}, ${env['batteryTempC'] ?? '?'}C, ${env['batteryVoltageMv'] ?? '?'}mV)',
+      if (env['thermalStatus'] != null) 'thermal': '${env['thermalStatus']}',
+      if (env['locale'] != null) 'locale': '${env['locale']}',
+      if (env['timeZone'] != null)
+        'tz': '${env['timeZone']} (${env['timeZoneOffsetMinutes'] ?? 0}m)',
+    });
+
+    _logs.debug('env.app', 'App & bandd binary', {
+      if (env['packageName'] != null) 'pkg': '${env['packageName']}',
+      if (env['minSdk'] != null) 'min_sdk': '${env['minSdk']}',
+      if (env['targetSdk'] != null) 'target_sdk': '${env['targetSdk']}',
+      if (env['installerPackage'] != null) 'installer': '${env['installerPackage']}',
+      if (env['processPid'] != null) 'pid': '${env['processPid']}',
+      if (env['processUid'] != null) 'uid': '${env['processUid']}',
+      if (env['banddExists'] != null) 'bandd_exists': '${env['banddExists']}',
+      if (env['banddExecutable'] != null) 'bandd_exec': '${env['banddExecutable']}',
+      if (env['banddSizeBytes'] != null) 'bandd_bytes': '${env['banddSizeBytes']}',
+      if (env['firstInstallTimeUtc'] != null)
+        'installed': '${env['firstInstallTimeUtc']}',
+      if (env['lastUpdateTimeUtc'] != null) 'updated': '${env['lastUpdateTimeUtc']}',
+      if (_rootIdLine != 'unknown') 'root_id': _rootIdLine,
+    });
+
+    _logs.debug('env.telephony', 'TelephonyManager state', {
+      if (_telephonyEnv['phoneType'] != null) 'phone_type': '${_telephonyEnv['phoneType']}',
+      if (_telephonyEnv['dataNetworkType'] != null)
+        'data_rat': '${_telephonyEnv['dataNetworkType']}',
+      if (_telephonyEnv['voiceNetworkType'] != null)
+        'voice_rat': '${_telephonyEnv['voiceNetworkType']}',
+      if (_telephonyEnv['defaultDataSubId'] != null)
+        'data_sub': '${_telephonyEnv['defaultDataSubId']}',
+      if (_telephonyEnv['defaultVoiceSubId'] != null)
+        'voice_sub': '${_telephonyEnv['defaultVoiceSubId']}',
+      if (_telephonyEnv['defaultSmsSubId'] != null)
+        'sms_sub': '${_telephonyEnv['defaultSmsSubId']}',
+      if (_telephonyEnv['simStates'] != null) 'sim_states': '${_telephonyEnv['simStates']}',
+      if ((_telephonyEnv['simOperator']?.toString() ?? '').isNotEmpty)
+        'sim_op': '${_telephonyEnv['simOperator']} (${_telephonyEnv['simOperatorName'] ?? ''})',
+      if ((_telephonyEnv['networkOperator']?.toString() ?? '').isNotEmpty)
+        'net_op':
+            '${_telephonyEnv['networkOperator']} (${_telephonyEnv['networkOperatorName'] ?? ''})',
+    });
+
+    for (final s in _simSlots) {
+      _logs.debug('env.sim', 'SIM ${s.slot + 1} metadata', {
+        'slot': s.slot.toString(),
+        'sub_id': s.subscriptionId.toString(),
+        'display': s.displayName,
+        'carrier': s.carrierName,
+        'mcc': s.mcc,
+        'mnc': s.mnc,
+      });
+    }
+  }
+
+  Future<void> _collectAndLogDaemonDiagnostics(ProbeInfo probe) async {
+    try {
+      final diag = await _backend.diagnostics();
+      _daemonDiagnostics = diag;
+      if (diag.isNotEmpty) {
+        _logs.debug('daemon.diag', 'Daemon runtime diagnostics', {
+          if (diag['uid'] != null) 'uid': '${diag['uid']}',
+          if (diag['gid'] != null) 'gid': '${diag['gid']}',
+          if (diag['pid'] != null) 'pid': '${diag['pid']}',
+          if (diag['selinux_enforce'] != null) 'enforce': '${diag['selinux_enforce']}',
+          if (diag['kernel_version'] != null) 'kernel': '${diag['kernel_version']}',
+        });
+
+        final props = _asStringMap(diag['props']);
+        if (props.isNotEmpty) {
+          _logs.debug(
+            'daemon.props',
+            'Daemon allowlisted Android properties',
+            props.map((k, v) => MapEntry(k, v.toString())),
+          );
+        }
+        final nodes = _asStringMap(diag['nodes']);
+        if (nodes.isNotEmpty) {
+          _logs.debug(
+            'daemon.nodes',
+            'Modem device nodes and SELinux labels',
+            nodes.map((k, v) => MapEntry(k, v.toString())),
+          );
+        }
+        final procs = _asStringMap(diag['modem_processes']);
+        if (procs.isNotEmpty) {
+          _logs.debug(
+            'daemon.procs',
+            'Running modem/RIL processes',
+            procs.map((k, v) => MapEntry('pid_$k', v.toString())),
+          );
+        }
+        final services = diag['radio_services'];
+        if (services is List && services.isNotEmpty) {
+          _logs.debug('daemon.services', 'Registered radio Binder services', {
+            'count': services.length.toString(),
+            'services': services.take(15).join(' ; '),
+          });
+        }
+      }
+    } catch (e) {
+      _logs.debug('daemon.diag', 'Daemon diagnostics RPC failed: $e');
+    }
+
+    if (probe.backend == 'mediatek_at') {
+      try {
+        final mtk = await _backend.probeOemMtkService(0);
+        _mtkServiceProbe = mtk;
+        if (mtk.isNotEmpty) {
+          _logs.debug(
+            'daemon.mtk_oem',
+            'OEM MTK RootService probe',
+            mtk.map((k, v) => MapEntry(k, v.toString())),
+          );
+        }
+      } catch (e) {
+        _logs.debug('daemon.mtk_oem', 'OEM MTK RootService probe failed: $e');
+      }
+    }
+  }
+
   Future<String> buildDiagnosticsHeader() async {
+    final env = _envInfo;
+    final envProps = _asStringMap(env['props']);
+    final perms = _asStringMap(env['grantedPermissions']);
+    final diag = _daemonDiagnostics;
+    final diagProps = _asStringMap(diag['props']);
+    final diagNodes = _asStringMap(diag['nodes']);
+    final diagProcs = _asStringMap(diag['modem_processes']);
+    final diagServices = diag['radio_services'];
+    final buildMode = kReleaseMode ? 'release' : (kProfileMode ? 'profile' : 'debug');
+    final versionName = env['versionName']?.toString() ?? 'unknown';
+    final versionCode = env['versionCode']?.toString() ?? '0';
+
     final lines = <String>[
-      'App: Band Selector 0.1.0+1',
-      'RootGranted: $_rootGranted (manager=$_rootManager, selinux=$_selinuxContext)',
-      'SelectedSlot: $_selectedSlot',
-      'ReadOnlyMode: $_readOnlyMode',
+      '[App & Runtime]',
+      'App: Band Selector $versionName+$versionCode ($buildMode)',
+      'Package: ${env['packageName'] ?? 'io.github.femdiya.bandselector'} (minSdk=${env['minSdk'] ?? '?'}, targetSdk=${env['targetSdk'] ?? '?'})',
+      'Installer: ${env['installerPackage'] ?? 'unknown'}',
+      'Process: pid=${env['processPid'] ?? '?'} uid=${env['processUid'] ?? '?'} appCtx=${env['appSelinuxContext'] ?? 'unknown'}',
+      'Permissions: READ_PHONE_STATE=${perms['READ_PHONE_STATE'] ?? _telephonyEnv['hasReadPhoneState'] ?? '?'}, ACCESS_FINE_LOCATION=${perms['ACCESS_FINE_LOCATION'] ?? _telephonyEnv['hasFineLocation'] ?? '?'}',
+      'bandd Binary: exists=${env['banddExists'] ?? '?'} exec=${env['banddExecutable'] ?? '?'} bytes=${env['banddSizeBytes'] ?? '?'}',
+      '',
+      '[Device & OS]',
+      'Device: ${env['manufacturer'] ?? '?'} ${env['brand'] ?? ''} ${env['model'] ?? _probe?.deviceModel ?? '?'} (${env['device'] ?? '?'}/${env['product'] ?? '?'})',
+      'Android: ${env['androidRelease'] ?? '?'} (API ${env['sdkInt'] ?? '?'}, patch=${env['securityPatch'] ?? '?'}, inc=${env['incremental'] ?? '?'})',
+      'OEM ROM: ${_oemRomVersion(envProps)}',
+      'Build: display=${env['buildDisplay'] ?? '?'} type=${env['buildType'] ?? '?'} tags=${env['buildTags'] ?? '?'}',
+      'Fingerprint: ${env['fingerprint'] ?? 'unknown'}',
+      'SoC Props: board=${env['board'] ?? '?'} hw=${env['hardware'] ?? '?'} platform=${envProps['ro.board.platform'] ?? diagProps['ro.board.platform'] ?? '?'} soc=${env['socManufacturer'] ?? '?'}/${env['socModel'] ?? '?'}',
+      'ABIs: ${(env['supportedAbis'] as List?)?.join(', ') ?? 'unknown'}',
+      'Boot: slot=${envProps['ro.boot.slot_suffix'] ?? diagProps['ro.boot.slot_suffix'] ?? '?'} verified=${envProps['ro.boot.verifiedbootstate'] ?? '?'} locked=${envProps['ro.boot.flash.locked'] ?? '?'} treble=${envProps['ro.treble.enabled'] ?? '?'} vndk=${envProps['ro.vndk.version'] ?? '?'}',
+      'Baseband: ${env['radioVersion'] ?? _probe?.basebandVersion ?? 'unknown'}',
+      '',
+      '[Hardware & Kernel]',
+      'Kernel: ${env['kernelVersion'] ?? diag['kernel_version'] ?? 'unknown'}',
+      'CPU: arch=${env['osArch'] ?? '?'} cores=${env['cpuCores'] ?? '?'} hw=${env['cpuHardware'] ?? '?'}',
+      'Memory: RAM ${env['ramAvailMb'] ?? '?'}/${env['ramTotalMb'] ?? '?'} MB (lowMem=${env['lowMemory'] ?? '?'})',
+      'Storage: ${env['storageAvailMb'] ?? '?'}/${env['storageTotalMb'] ?? '?'} MB free',
+      'Power & Thermal: uptime=${env['uptimeSeconds'] ?? '?'}s battery=${env['batteryPct'] ?? '?'}% (${env['batteryStatus'] ?? '?'}, ${env['batteryTempC'] ?? '?'}C, ${env['batteryVoltageMv'] ?? '?'}mV) thermal=${env['thermalStatus'] ?? '?'}',
+      'Locale & TZ: ${env['locale'] ?? '?'} / ${env['timeZone'] ?? '?'} (offset=${env['timeZoneOffsetMinutes'] ?? '?'}m)',
+      '',
+      '[Root & SELinux]',
+      'RootGranted: $_rootGranted (manager=$_rootManager, rootCtx=$_selinuxContext, enforce=$_selinuxEnforce)',
+      if (_rootIdLine != 'unknown') 'RootId: $_rootIdLine',
+      if (diag.isNotEmpty)
+        'Daemon: uid=${diag['uid'] ?? '?'} gid=${diag['gid'] ?? '?'} pid=${diag['pid'] ?? '?'} enforce=${diag['selinux_enforce'] ?? '?'}',
+      '',
+      '[Modem & Daemon]',
       if (_probe != null) ...[
-        'Backend: ${_probe!.backend} (${_probe!.socFamily}, tier=${_probe!.tier})',
+        'Backend: ${_probe!.backend} (${_probe!.socFamily}, tier=${_probe!.tier}, readOnly=${_probe!.readOnlyBackend})',
         'Transport: ${_probe!.transport}',
-        'Persistence: ${_probe!.persistence.name}',
-        if (_probe!.deviceModel != null) 'Model: ${_probe!.deviceModel}',
-        if (_probe!.basebandVersion != null)
-          'Baseband: ${_probe!.basebandVersion}',
+        'Persistence: ${_probe!.persistence.name} (nrSplit=${_probe!.nrSplitSupported})',
+        if (_probe!.fallbackTarget != null) 'FallbackTarget: ${_probe!.fallbackTarget}',
+        if (_probe!.sepolicyHint != null) 'SepolicyHint: ${_probe!.sepolicyHint}',
+      ] else
+        'Backend: not initialized',
+      if (_mtkServiceProbe.isNotEmpty) 'OEM MTK Probe: $_mtkServiceProbe',
+      if (diagNodes.isNotEmpty) ...[
+        'Device Nodes:',
+        for (final entry in diagNodes.entries) '  ${entry.key}: ${entry.value}',
       ],
+      if (diagProcs.isNotEmpty)
+        'Modem Processes: ${diagProcs.entries.map((e) => '${e.value}(${e.key})').join(', ')}',
+      if (diagServices is List && diagServices.isNotEmpty)
+        'Radio Services (${diagServices.length}): ${diagServices.take(15).join('; ')}',
+      if (diagProps.isNotEmpty) ...[
+        'Daemon Props:',
+        for (final entry in diagProps.entries) '  ${entry.key}=${entry.value}',
+      ],
+      '',
+      '[Telephony & SIM]',
+      'Modems: active=${_telephonyEnv['activeModemCount'] ?? '?'} supported=${_telephonyEnv['supportedModemCount'] ?? '?'} phoneType=${_telephonyEnv['phoneType'] ?? '?'} airplane=${_telephonyEnv['airplaneModeOn'] ?? '?'}',
+      'Network: dataRat=${_telephonyEnv['dataNetworkType'] ?? '?'} voiceRat=${_telephonyEnv['voiceNetworkType'] ?? '?'} simOp=${_telephonyEnv['simOperator'] ?? ''} netOp=${_telephonyEnv['networkOperator'] ?? ''}',
+      'SIM States: ${_telephonyEnv['simStates'] ?? '{}'} (defaultDataSub=${_telephonyEnv['defaultDataSubId'] ?? '?'})',
+      for (final s in _simSlots)
+        'SIM ${s.slot + 1}: sub=${s.subscriptionId} display=${s.displayName} carrier=${s.carrierName} mcc=${s.mcc} mnc=${s.mnc}',
+      '',
+      '[Active State & Snapshot]',
+      'SelectedSlot: $_selectedSlot | ReadOnlyMode: $_readOnlyMode | MockProfile: ${_activeMockProfile ?? 'none'}',
+      'StockSnapshotVerified: $hasValidStockSnapshot',
       if (_stockSnapshot?.rawRestoreCmd != null)
         'StockRestoreCmd: ${_stockSnapshot!.rawRestoreCmd}',
+      if (_liveChannels.isNotEmpty)
+        'LiveRF: ${_liveChannels.map((c) => '${c.code}(${c.role},arfcn=${c.arfcn ?? '?'},pci=${c.pci ?? '?'},bw=${c.bandwidthKhz ?? '?'},rsrp=${c.rsrpDbm ?? '?'},rsrq=${c.rsrqDb ?? '?'},sinr=${c.sinrDb ?? '?'})').join('; ')}',
     ];
-    return lines.join('\n');
+    return PiiRedactor.redact(lines.join('\n'));
   }
 
   Future<bool> exportLogsSaveAs() async {

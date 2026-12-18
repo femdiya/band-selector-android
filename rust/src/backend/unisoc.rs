@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use crate::backend::{
-    collect_live_rf_from_dumpsys, current_uid, probe_device_nodes, BackendError, ModemBackend,
+    build_diagnostics_report, collect_live_rf_from_dumpsys, BackendError, ModemBackend,
 };
 use crate::protocol::{
-    BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, LiveRfResult, PersistenceKind,
-    ProbeInfo,
+    emit_log, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, LiveRfResult, LogLevel,
+    PersistenceKind, ProbeInfo,
 };
 use crate::safety::read_selinux_context;
 
@@ -38,6 +38,12 @@ impl ModemBackend for UnisocBackend {
     }
 
     fn get_bands(&mut self, _slot: u8) -> Result<BandsSnapshot, BackendError> {
+        emit_log(
+            LogLevel::Debug,
+            "bandd.unisoc",
+            "Unisoc backend returning EngineerMode fallback",
+            None,
+        );
         Err(BackendError::new(
             ErrorCode::OemUiFallback,
             "Unisoc firmware exposes experimental EngineerMode band selection.",
@@ -65,11 +71,6 @@ impl ModemBackend for UnisocBackend {
     }
 
     fn diagnostics(&mut self) -> Result<DiagnosticsReport, BackendError> {
-        Ok(DiagnosticsReport {
-            probe: self.probe(),
-            uid: current_uid(),
-            props: self.props.clone(),
-            nodes: probe_device_nodes(),
-        })
+        Ok(build_diagnostics_report(self.probe(), &self.props))
     }
 }

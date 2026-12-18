@@ -7,6 +7,8 @@ import 'log_store.dart';
 
 abstract class BandBackendClient {
   Stream<Map<dynamic, dynamic>> get logEvents;
+  Future<Map<String, dynamic>> environmentInfo();
+  Future<Map<String, dynamic>> telephonyEnvironment();
   Future<Map<String, dynamic>> rootStatus();
   Future<void> start({String? mockProfile});
   Future<void> stop();
@@ -58,6 +60,28 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
       .receiveBroadcastStream()
       .where((e) => e is Map)
       .cast<Map<dynamic, dynamic>>();
+
+  @override
+  Future<Map<String, dynamic>> environmentInfo() async {
+    try {
+      final res = await _daemon.invokeMapMethod<String, dynamic>('environmentInfo');
+      return res ?? <String, dynamic>{};
+    } catch (e) {
+      _logs.debug('telemetry', 'Failed reading device environmentInfo: $e');
+      return <String, dynamic>{};
+    }
+  }
+
+  @override
+  Future<Map<String, dynamic>> telephonyEnvironment() async {
+    try {
+      final res = await _telemetry.invokeMapMethod<String, dynamic>('getTelephonyEnvironment');
+      return res ?? <String, dynamic>{};
+    } catch (e) {
+      _logs.debug('telemetry', 'Failed reading telephonyEnvironment: $e');
+      return <String, dynamic>{};
+    }
+  }
 
   @override
   Future<Map<String, dynamic>> rootStatus() async {
@@ -151,7 +175,8 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
       return (raw ?? const [])
           .map((e) => LiveChannelBand.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
-    } catch (_) {
+    } catch (e) {
+      _logs.debug('telemetry', 'CellInfo fallback failed: $e');
       return const [];
     }
   }
@@ -168,7 +193,8 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
       return (raw ?? const [])
           .map((e) => SimSlotInfo.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
-    } catch (_) {
+    } catch (e) {
+      _logs.debug('telemetry', 'Failed reading SIM slots: $e');
       return const [];
     }
   }

@@ -36,6 +36,8 @@ class RootDaemonBridge(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor: ExecutorService = Executors.newCachedThreadPool()
     private val writeLock = Any()
+    private val logLock = Any()
+    private val startupLogBuffer = ArrayDeque<Map<String, Any?>>()
     private val requestId = AtomicLong(1)
     private val pending = ConcurrentHashMap<Long, CompletableFuture<Map<String, Any?>>>()
 
@@ -54,15 +56,29 @@ class RootDaemonBridge(
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-        eventSink = events
+        synchronized(logLock) {
+            eventSink = events
+            if (events != null) {
+                while (startupLogBuffer.isNotEmpty()) {
+                    events.success(startupLogBuffer.removeFirst())
+                }
+            }
+        }
     }
 
     override fun onCancel(arguments: Any?) {
-        eventSink = null
+        synchronized(logLock) {
+            eventSink = null
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "environmentInfo" -> executor.execute {
+                val info = DeviceEnvironment.collect(context)
+                mainHandler.post { result.success(info) }
+            }
+
             "rootStatus" -> executor.execute {
                 val info = queryRootStatus()
                 mainHandler.post { result.success(info) }
@@ -116,27 +132,52 @@ class RootDaemonBridge(
         val shell = Shell.getShell()
         val granted = Shell.isAppGrantedRoot() == true
         var selinux = "unknown"
+        var selinuxEnforce = "unknown"
+        var rootId = "unknown"
         var manager = "none"
         if (granted) {
             val res = Shell.cmd(
-                "id -Z 2>/dev/null || cat /proc/self/attr/current 2>/dev/null || echo unknown",
-                "if command -v magisk >/dev/null 2>&1; then magisk -v; elif command -v ksud >/dev/null 2>&1; then ksud -V; elif command -v apd >/dev/null 2>&1; then apd -V; else echo su; fi",
+                "id 2>/dev/null || echo unknown",
+                "getenforce 2>/dev/null || cat /sys/fs/selinux/enforce 2>/dev/null || echo unknown",
+                "if command -v magisk >/dev/null 2>&1; then magisk -v; elif command -v ksud >/dev/null 2>&1; then ksud -V; elif command -v apd >/dev/null 2>&1; then apd -V; elif command -v su >/dev/null 2>&1; then su -v; else echo su; fi",
             ).exec()
             if (res.out.isNotEmpty()) {
-                selinux = res.out[0].trim()
+                rootId = res.out[0].trim()
+                val ctxMatch = Regex("""context=([^\s]+)""").find(rootId)
+                selinux = ctxMatch?.groupValues?.get(1) ?: run {
+                    val z = Shell.cmd("id -Z 2>/dev/null || cat /proc/self/attr/current 2>/dev/null || echo unknown").exec()
+                    z.out.firstOrNull()?.trim()?.ifEmpty { "unknown" } ?: "unknown"
+                }
             }
             if (res.out.size > 1) {
-                manager = res.out[1].trim()
+                selinuxEnforce = when (res.out[1].trim()) {
+                    "1", "Enforcing", "enforcing" -> "Enforcing"
+                    "0", "Permissive", "permissive" -> "Permissive"
+                    else -> res.out[1].trim().ifEmpty { "unknown" }
+                }
+            }
+            if (res.out.size > 2) {
+                manager = res.out[2].trim().ifEmpty { "su" }
             }
         }
         emitBridgeLog(
             "DEBUG",
-            "Root probe complete: granted=$granted manager=$manager selinux=$selinux",
+            "Root probe complete",
+            mapOf(
+                "granted" to granted.toString(),
+                "is_root" to shell.isRoot.toString(),
+                "manager" to manager,
+                "selinux" to selinux,
+                "selinux_enforce" to selinuxEnforce,
+                "root_id" to rootId,
+            ),
         )
         return mapOf(
             "granted" to granted,
             "isRoot" to shell.isRoot,
             "selinux" to selinux,
+            "selinuxEnforce" to selinuxEnforce,
+            "rootId" to rootId,
             "manager" to manager,
             "deviceId" to computeDeviceOriginId(),
         )
@@ -166,11 +207,16 @@ class RootDaemonBridge(
 
         val proc: Process
         val mode: String
+        val binSize = binFile.length()
         if (!mockProfile.isNullOrBlank()) {
             if (!Regex("^[a-z0-9_]+$").matches(mockProfile)) {
                 throw IllegalArgumentException("Invalid mock profile")
             }
-            emitBridgeLog("INFO", "Starting bandd in mock mode ($mockProfile)")
+            emitBridgeLog(
+                "INFO",
+                "Starting bandd in mock mode ($mockProfile)",
+                mapOf("binary" to binFile.path, "size_bytes" to binSize.toString()),
+            )
             proc = ProcessBuilder(binFile.path, "--mock=$mockProfile").start()
             mode = "mock:$mockProfile"
         } else {
@@ -178,7 +224,11 @@ class RootDaemonBridge(
             if (Shell.isAppGrantedRoot() != true || !shell.isRoot) {
                 throw IllegalStateException("Root access (su) was not granted")
             }
-            emitBridgeLog("INFO", "Starting isolated root bandd daemon")
+            emitBridgeLog(
+                "INFO",
+                "Starting isolated root bandd daemon",
+                mapOf("binary" to binFile.path, "size_bytes" to binSize.toString()),
+            )
             proc = ProcessBuilder("su", "-c", "exec '${binFile.path}'").start()
             mode = "root"
         }
@@ -243,6 +293,16 @@ class RootDaemonBridge(
         } catch (e: Exception) {
             emitBridgeLog("DEBUG", "Daemon stdout closed: ${e.message}")
         } finally {
+            val exitCode = try {
+                if (!proc.isAlive) proc.exitValue().toString() else "alive"
+            } catch (_: Exception) {
+                "unknown"
+            }
+            emitBridgeLog(
+                "DEBUG",
+                "Daemon stdout stream ended",
+                mapOf("exit_code" to exitCode),
+            )
             val err = IllegalStateException("bandd process closed stdout")
             pending.values.forEach { it.completeExceptionally(err) }
             pending.clear()
@@ -288,15 +348,31 @@ class RootDaemonBridge(
         executor.shutdownNow()
     }
 
-    private fun emitBridgeLog(level: String, msg: String) {
-        val map = mapOf(
-            "event" to "log",
-            "ts" to Instant.now().toString(),
-            "level" to level,
-            "src" to "android.bridge",
-            "msg" to msg,
-        )
-        mainHandler.post { eventSink?.success(map) }
+    private fun emitBridgeLog(
+        level: String,
+        msg: String,
+        fields: Map<String, String>? = null,
+    ) {
+        val map = LinkedHashMap<String, Any?>()
+        map["event"] = "log"
+        map["ts"] = Instant.now().toString()
+        map["level"] = level
+        map["src"] = "android.bridge"
+        map["msg"] = msg
+        if (!fields.isNullOrEmpty()) {
+            map["fields"] = fields
+        }
+        synchronized(logLock) {
+            val sink = eventSink
+            if (sink == null) {
+                if (startupLogBuffer.size >= 128) {
+                    startupLogBuffer.removeFirst()
+                }
+                startupLogBuffer.addLast(map)
+            } else {
+                mainHandler.post { sink.success(map) }
+            }
+        }
     }
 
     private fun jsonObjectToMap(obj: JSONObject): Map<String, Any?> {

@@ -1,4 +1,3 @@
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/band_models.dart';
@@ -44,10 +43,6 @@ class BandsScreen extends StatelessWidget {
                             value: 'reset_stock',
                             enabled: controller.hasValidStockSnapshot,
                             child: const Text('Reset to Stock'),
-                          ),
-                          const PopupMenuItem(
-                            value: 'copy_diag',
-                            child: Text('Copy Diagnostics'),
                           ),
                           const PopupMenuItem(
                             value: 'mock_mtk',
@@ -174,14 +169,6 @@ class BandsScreen extends StatelessWidget {
         );
         if (confirmed == true && context.mounted) {
           await controller.resetToStock(expectedSlot: slotAtDialogOpen);
-        }
-      case 'copy_diag':
-        final text = await controller.buildDiagnosticsHeader();
-        await Clipboard.setData(ClipboardData(text: text));
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Sanitized diagnostics copied.')),
-          );
         }
       case 'mock_mtk':
         await controller.startMockMode('dimensity9300');

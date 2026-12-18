@@ -10,8 +10,8 @@ use std::fmt;
 
 use crate::catalog::make_band_entry;
 use crate::protocol::{
-    BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, ErrorPayload, LiveChannelBand,
-    LiveRfResult, ProbeInfo,
+    emit_log, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, ErrorPayload,
+    LiveChannelBand, LiveRfResult, LogLevel, ProbeInfo,
 };
 
 #[derive(Debug, Clone)]
@@ -119,7 +119,7 @@ pub fn create_backend(mock_profile: Option<&str>) -> Box<dyn ModemBackend> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if hw.contains("qcom")
+    let selected: Box<dyn ModemBackend> = if hw.contains("qcom")
         || soc_mfg.contains("qualcomm")
         || soc_mfg.contains("qti")
         || platform.starts_with("sm")
@@ -130,20 +130,16 @@ pub fn create_backend(mock_profile: Option<&str>) -> Box<dyn ModemBackend> {
         || platform.starts_with("taro")
         || platform.starts_with("sun")
     {
-        return Box::new(qualcomm::QualcommBackend::new(props));
-    }
-
-    if hw.starts_with("mt")
+        Box::new(qualcomm::QualcommBackend::new(props))
+    } else if hw.starts_with("mt")
         || platform.starts_with("mt")
         || soc_mfg.contains("mediatek")
         || soc_model.starts_with("mt")
         || soc_model.contains("dimensity")
         || soc_model.contains("helio")
     {
-        return Box::new(mediatek::MediaTekBackend::new(props));
-    }
-
-    if hw.contains("slider")
+        Box::new(mediatek::MediaTekBackend::new(props))
+    } else if hw.contains("slider")
         || hw.contains("oriole")
         || hw.contains("raven")
         || hw.contains("cheetah")
@@ -157,19 +153,51 @@ pub fn create_backend(mock_profile: Option<&str>) -> Box<dyn ModemBackend> {
         || platform.contains("tensor")
         || path_exists("/dev/umts_router")
     {
-        return Box::new(tensor::TensorBackend::new(props));
-    }
-
-    if hw.contains("ums")
+        Box::new(tensor::TensorBackend::new(props))
+    } else if hw.contains("ums")
         || hw.contains("sp98")
         || platform.contains("ums")
         || soc_mfg.contains("unisoc")
         || soc_mfg.contains("sprd")
     {
-        return Box::new(unisoc::UnisocBackend::new(props));
-    }
+        Box::new(unisoc::UnisocBackend::new(props))
+    } else {
+        Box::new(fallback::FallbackBackend::new(props))
+    };
 
-    Box::new(fallback::FallbackBackend::new(props))
+    let probe = selected.probe();
+    let mut fields = BTreeMap::new();
+    fields.insert("hw".into(), hw);
+    fields.insert("platform".into(), platform);
+    fields.insert("soc_mfg".into(), soc_mfg);
+    fields.insert("soc_model".into(), soc_model);
+    fields.insert("selected".into(), probe.backend);
+    fields.insert("soc_family".into(), probe.soc_family);
+    emit_log(
+        LogLevel::Debug,
+        "bandd.probe",
+        "Selected modem backend from device properties",
+        Some(fields),
+    );
+    selected
+}
+
+pub fn build_diagnostics_report(
+    probe: ProbeInfo,
+    props: &BTreeMap<String, String>,
+) -> DiagnosticsReport {
+    DiagnosticsReport {
+        probe,
+        uid: current_uid(),
+        gid: current_gid(),
+        pid: current_pid(),
+        selinux_enforce: read_selinux_enforce(),
+        kernel_version: read_kernel_version(),
+        props: props.clone(),
+        nodes: probe_device_nodes(),
+        modem_processes: probe_modem_processes(),
+        radio_services: probe_radio_services(),
+    }
 }
 
 pub fn read_android_props() -> BTreeMap<String, String> {
@@ -177,14 +205,46 @@ pub fn read_android_props() -> BTreeMap<String, String> {
     {
         let mut map = BTreeMap::new();
         const KEYS: &[&str] = &[
+            // OS & ROM
+            "ro.build.version.release",
+            "ro.build.version.sdk",
+            "ro.build.version.security_patch",
+            "ro.build.fingerprint",
+            "ro.build.display.id",
+            "ro.mi.os.version.name",
+            "ro.mi.os.version.incremental",
+            "ro.miui.ui.version.name",
+            "ro.build.version.oneui",
+            "ro.build.version.oplusrom",
+            "ro.lineage.version",
+            // Hardware & SoC
+            "ro.product.manufacturer",
+            "ro.product.brand",
+            "ro.product.model",
+            "ro.product.device",
+            "ro.product.name",
             "ro.hardware",
             "ro.board.platform",
             "ro.soc.manufacturer",
             "ro.soc.model",
-            "ro.product.manufacturer",
-            "ro.product.model",
+            "ro.boot.slot_suffix",
+            "ro.boot.verifiedbootstate",
+            "ro.boot.flash.locked",
+            // Radio & Modem
             "gsm.version.baseband",
+            "gsm.version.ril-impl",
+            "gsm.network.type",
+            "gsm.sim.state",
+            "gsm.operator.numeric",
+            "gsm.operator.alpha",
+            "persist.radio.multisim.config",
+            "ro.telephony.default_network",
             "persist.vendor.service.atci.sim",
+            "persist.vendor.service.atci.autostart",
+            "ro.vendor.radio.max.multisim",
+            "ro.vendor.mtk_protocol1_rat_config",
+            "vendor.ril.mtk",
+            "ro.vendor.qti.va_aosp.support",
         ];
         for key in KEYS {
             if let Ok(output) = std::process::Command::new("getprop").arg(key).output() {
@@ -204,26 +264,124 @@ pub fn read_android_props() -> BTreeMap<String, String> {
     }
 }
 
+#[cfg(unix)]
+fn format_unix_node(path: &str) -> String {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return format!("err({})", e.kind()),
+    };
+    let ft = meta.file_type();
+    let kind = if ft.is_socket() {
+        "sock"
+    } else if ft.is_char_device() {
+        "chr"
+    } else if ft.is_block_device() {
+        "blk"
+    } else if ft.is_dir() {
+        "dir"
+    } else if ft.is_file() {
+        "file"
+    } else if ft.is_fifo() {
+        "fifo"
+    } else if ft.is_symlink() {
+        "link"
+    } else {
+        "other"
+    };
+    let mode = meta.mode() & 0o7777;
+    let uid = meta.uid();
+    let gid = meta.gid();
+    let ctx = read_selinux_xattr(path).unwrap_or_else(|| "none".to_string());
+    format!("{kind} mode={mode:04o} owner={uid}:{gid} ctx={ctx}")
+}
+
+#[cfg(unix)]
+fn read_selinux_xattr(path: &str) -> Option<String> {
+    let c_path = std::ffi::CString::new(path).ok()?;
+    let c_attr = std::ffi::CString::new("security.selinux").ok()?;
+    let mut buf = [0u8; 256];
+    // SAFETY: c_path and c_attr are valid C strings and buf is valid writable memory.
+    let len = unsafe {
+        libc::lgetxattr(
+            c_path.as_ptr(),
+            c_attr.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let text = String::from_utf8_lossy(slice)
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+#[cfg(unix)]
+fn scan_dir_nodes(
+    dir: &str,
+    limit: usize,
+    predicate: impl Fn(&str) -> bool,
+    map: &mut BTreeMap<String, String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| predicate(n))
+        .collect();
+    names.sort();
+    for name in names.into_iter().take(limit) {
+        let full = format!("{dir}/{name}");
+        map.entry(full.clone())
+            .or_insert_with(|| format_unix_node(&full));
+    }
+}
+
 pub fn probe_device_nodes() -> BTreeMap<String, String> {
     #[cfg(unix)]
     {
         let mut map = BTreeMap::new();
         const PATHS: &[&str] = &[
+            "/dev/socket/rild",
+            "/dev/socket/rild2",
             "/dev/socket/rild-atci",
+            "/dev/socket/rild-atci2",
             "/dev/radio/pttycmd1",
             "/dev/radio/ptty2cmd1",
             "/dev/umts_router",
             "/dev/stty_lte0",
             "/dev/stty_lte1",
+            "/dev/diag",
             "/mnt/vendor/efs/nv_normal.bin",
         ];
         for p in PATHS {
-            let status = match std::fs::metadata(p) {
-                Ok(_) => "present".to_string(),
-                Err(e) => format!("err({})", e.kind()),
-            };
-            map.insert((*p).to_string(), status);
+            map.insert((*p).to_string(), format_unix_node(p));
         }
+        scan_dir_nodes(
+            "/dev/socket",
+            24,
+            |n| n.contains("atci") || n.contains("ril"),
+            &mut map,
+        );
+        scan_dir_nodes("/dev/radio", 24, |_| true, &mut map);
+        scan_dir_nodes(
+            "/dev",
+            24,
+            |n| n.starts_with("ttyC") || n.starts_with("smd") || n.starts_with("qrtr"),
+            &mut map,
+        );
         map
     }
     #[cfg(not(unix))]
@@ -247,12 +405,149 @@ pub fn path_exists(path: &str) -> bool {
 pub fn current_uid() -> u32 {
     #[cfg(unix)]
     {
-        // SAFETY: getuid() is a trivial thread-safe POSIX getter with no preconditions.
+        // SAFETY: geteuid() is a trivial thread-safe POSIX getter with no preconditions.
         unsafe { libc::geteuid() as u32 }
     }
     #[cfg(not(unix))]
     {
         0
+    }
+}
+
+pub fn current_gid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: getegid() is a trivial thread-safe POSIX getter with no preconditions.
+        unsafe { libc::getegid() as u32 }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+pub fn current_pid() -> u32 {
+    std::process::id()
+}
+
+pub fn read_selinux_enforce() -> String {
+    #[cfg(unix)]
+    {
+        match std::fs::read_to_string("/sys/fs/selinux/enforce") {
+            Ok(s) => match s.trim() {
+                "1" => "enforcing".to_string(),
+                "0" => "permissive".to_string(),
+                other if !other.is_empty() => other.to_string(),
+                _ => "unknown".to_string(),
+            },
+            Err(_) => "unknown".to_string(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        "windows_host".to_string()
+    }
+}
+
+pub fn read_kernel_version() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let raw = std::fs::read_to_string("/proc/version").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(trimmed.chars().take(240).collect())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+pub fn probe_modem_processes() -> BTreeMap<String, String> {
+    #[cfg(unix)]
+    {
+        const NEEDLES: &[&str] = &[
+            "atcid",
+            "mtkfusionrild",
+            "mtkrild",
+            "rild",
+            "qcrild",
+            "cbd",
+            "qrtr-ns",
+            "radio",
+            "modem",
+        ];
+        let mut out = BTreeMap::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let pid_str = name.to_string_lossy();
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+                continue;
+            };
+            let comm_trimmed = comm.trim();
+            let lower = comm_trimmed.to_ascii_lowercase();
+            if NEEDLES.iter().any(|n| lower.contains(n)) {
+                out.insert(pid_str.to_string(), comm_trimmed.to_string());
+                if out.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        BTreeMap::new()
+    }
+}
+
+pub fn probe_radio_services() -> Vec<String> {
+    #[cfg(unix)]
+    {
+        const NEEDLES: &[&str] = &[
+            "radio",
+            "modem",
+            "mtk",
+            "qti",
+            "telephony",
+            "atci",
+            "ims",
+            "ril",
+        ];
+        let Ok(output) = std::process::Command::new("service").arg("list").output() else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if NEEDLES.iter().any(|n| lower.contains(n)) {
+                out.push(trimmed.chars().take(180).collect());
+                if out.len() >= 40 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        Vec::new()
     }
 }
 
@@ -275,10 +570,21 @@ pub fn collect_live_rf_from_dumpsys(slot: u8) -> Result<LiveRfResult, BackendErr
             ));
         }
         let text = String::from_utf8_lossy(&output.stdout);
+        let channels = parse_dumpsys_telephony_bands(&text, slot);
+        let mut fields = BTreeMap::new();
+        fields.insert("slot".into(), slot.to_string());
+        fields.insert("source".into(), "dumpsys_telephony_registry".into());
+        fields.insert("channels".into(), channels.len().to_string());
+        emit_log(
+            LogLevel::Debug,
+            "bandd.rf",
+            "Extracted live RF channels from dumpsys telephony.registry",
+            Some(fields),
+        );
         Ok(LiveRfResult {
             slot,
             source: "dumpsys_telephony_registry".to_string(),
-            channels: parse_dumpsys_telephony_bands(&text, slot),
+            channels,
         })
     }
     #[cfg(not(unix))]
@@ -291,10 +597,11 @@ pub fn collect_live_rf_from_dumpsys(slot: u8) -> Result<LiveRfResult, BackendErr
     }
 }
 
-/// Parses serving & Carrier Aggregation bands from `dumpsys telephony.registry`.
+/// Parses serving & Carrier Aggregation bands and non-geolocating RF metrics
+/// from `dumpsys telephony.registry` (strictly omitting cell/TAC/LAC IDs).
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn parse_dumpsys_telephony_bands(dump: &str, slot: u8) -> Vec<LiveChannelBand> {
-    let mut channels = Vec::new();
+    let mut channels: Vec<LiveChannelBand> = Vec::new();
     let mut current_phone: Option<u8> = None;
 
     for raw_line in dump.lines() {
@@ -311,7 +618,7 @@ pub fn parse_dumpsys_telephony_bands(dump: &str, slot: u8) -> Vec<LiveChannelBan
 
         if line.contains("PhysicalChannelConfig") || line.contains("mBand=") {
             if let Some(ch) = parse_physical_channel_line(line) {
-                if !channels.iter().any(|existing: &LiveChannelBand| {
+                if !channels.iter().any(|existing| {
                     existing.rat == ch.rat
                         && existing.band_key == ch.band_key
                         && existing.role == ch.role
@@ -320,25 +627,64 @@ pub fn parse_dumpsys_telephony_bands(dump: &str, slot: u8) -> Vec<LiveChannelBan
                 }
             }
         } else if line.contains("CellIdentityLte") {
+            let pci = extract_kv_u16(line, "mPci=")
+                .or_else(|| extract_kv_u16(line, "pci="))
+                .filter(|&p| p <= 503);
+            let bandwidth_khz = extract_kv_u32(line, "mBandwidth=")
+                .or_else(|| extract_kv_u32(line, "bandwidth="))
+                .filter(|&bw| bw > 0 && bw < 1_000_000);
             for band_num in extract_bracket_numbers(line, "mBands=[") {
-                push_unique_channel(
+                upsert_channel_metrics(
                     &mut channels,
                     "lte",
                     &format!("b{band_num}"),
                     "serving",
                     None,
+                    pci,
+                    bandwidth_khz,
                 );
             }
         } else if line.contains("CellIdentityNr") {
+            let pci = extract_kv_u16(line, "mPci=")
+                .or_else(|| extract_kv_u16(line, "pci="))
+                .filter(|&p| p <= 1007);
             for band_num in extract_bracket_numbers(line, "mBands=[") {
-                push_unique_channel(
+                upsert_channel_metrics(
                     &mut channels,
                     "nr",
                     &format!("n{band_num}"),
                     "serving",
                     None,
+                    pci,
+                    None,
                 );
             }
+        } else if line.contains("CellSignalStrengthLte") {
+            let rsrp = extract_kv_i32(line, "rsrp=")
+                .or_else(|| extract_kv_i32(line, "mRsrp="))
+                .filter(|v| (-160..=-20).contains(v));
+            let rsrq = extract_kv_i32(line, "rsrq=")
+                .or_else(|| extract_kv_i32(line, "mRsrq="))
+                .filter(|v| (-40..=5).contains(v));
+            let sinr = extract_kv_i32(line, "rssnr=")
+                .or_else(|| extract_kv_i32(line, "mRssnr="))
+                .or_else(|| extract_kv_i32(line, "sinr="))
+                .filter(|v| (-30..=50).contains(v));
+            apply_signal_metrics(&mut channels, "lte", rsrp, rsrq, sinr);
+        } else if line.contains("CellSignalStrengthNr") {
+            let rsrp = extract_kv_i32(line, "ssRsrp=")
+                .or_else(|| extract_kv_i32(line, "mSsRsrp="))
+                .or_else(|| extract_kv_i32(line, "rsrp="))
+                .filter(|v| (-160..=-20).contains(v));
+            let rsrq = extract_kv_i32(line, "ssRsrq=")
+                .or_else(|| extract_kv_i32(line, "mSsRsrq="))
+                .or_else(|| extract_kv_i32(line, "rsrq="))
+                .filter(|v| (-40..=5).contains(v));
+            let sinr = extract_kv_i32(line, "ssSinr=")
+                .or_else(|| extract_kv_i32(line, "mSsSinr="))
+                .or_else(|| extract_kv_i32(line, "sinr="))
+                .filter(|v| (-30..=50).contains(v));
+            apply_signal_metrics(&mut channels, "nr", rsrp, rsrq, sinr);
         }
     }
 
@@ -404,6 +750,12 @@ fn parse_physical_channel_line(line: &str) -> Option<LiveChannelBand> {
     let entry = make_band_entry(rat, &key, true, true);
     let arfcn =
         extract_kv_u32(line, "mChannelNumber=").or_else(|| extract_kv_u32(line, "channelNumber="));
+    let pci = extract_kv_u16(line, "mPci=")
+        .or_else(|| extract_kv_u16(line, "pci="))
+        .filter(|&p| p <= 1007);
+    let bandwidth_khz = extract_kv_u32(line, "mCellBandwidthDownlinkKhz=")
+        .or_else(|| extract_kv_u32(line, "cellBandwidthDownlinkKhz="))
+        .filter(|&bw| bw > 0 && bw < 1_000_000);
 
     Some(LiveChannelBand {
         rat: rat.to_string(),
@@ -411,18 +763,34 @@ fn parse_physical_channel_line(line: &str) -> Option<LiveChannelBand> {
         code: entry.code,
         role: role.to_string(),
         arfcn,
+        pci,
+        bandwidth_khz,
+        rsrp_dbm: None,
+        rsrq_db: None,
+        sinr_db: None,
     })
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn push_unique_channel(
+fn upsert_channel_metrics(
     channels: &mut Vec<LiveChannelBand>,
     rat: &str,
     key: &str,
     role: &str,
     arfcn: Option<u32>,
+    pci: Option<u16>,
+    bandwidth_khz: Option<u32>,
 ) {
-    if channels.iter().any(|c| c.rat == rat && c.band_key == key) {
+    if let Some(existing) = channels
+        .iter_mut()
+        .find(|c| c.rat == rat && c.band_key == key)
+    {
+        if existing.pci.is_none() {
+            existing.pci = pci;
+        }
+        if existing.bandwidth_khz.is_none() {
+            existing.bandwidth_khz = bandwidth_khz;
+        }
         return;
     }
     let entry = make_band_entry(rat, key, true, true);
@@ -432,7 +800,70 @@ fn push_unique_channel(
         code: entry.code,
         role: role.to_string(),
         arfcn,
+        pci,
+        bandwidth_khz,
+        rsrp_dbm: None,
+        rsrq_db: None,
+        sinr_db: None,
     });
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn apply_signal_metrics(
+    channels: &mut [LiveChannelBand],
+    rat: &str,
+    rsrp: Option<i32>,
+    rsrq: Option<i32>,
+    sinr: Option<i32>,
+) {
+    if rsrp.is_none() && rsrq.is_none() && sinr.is_none() {
+        return;
+    }
+    for ch in channels.iter_mut().filter(|c| c.rat == rat) {
+        if ch.rsrp_dbm.is_none() {
+            ch.rsrp_dbm = rsrp;
+        }
+        if ch.rsrq_db.is_none() {
+            ch.rsrq_db = rsrq;
+        }
+        if ch.sinr_db.is_none() {
+            ch.sinr_db = sinr;
+        }
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn extract_kv_i32(line: &str, prefix: &str) -> Option<i32> {
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..].find(prefix) {
+        let pos = search_from + rel;
+        let prev_ok = pos == 0
+            || !line.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && line.as_bytes()[pos - 1] != b'_';
+        let start = pos + prefix.len();
+        if !prev_ok {
+            search_from = start;
+            continue;
+        }
+        let mut chars = line[start..].chars().peekable();
+        let mut num = String::new();
+        if chars.peek() == Some(&'-') {
+            num.push('-');
+            chars.next();
+        }
+        for c in chars {
+            if c.is_ascii_digit() {
+                num.push(c);
+            } else {
+                break;
+            }
+        }
+        if let Ok(v) = num.parse::<i32>() {
+            return Some(v);
+        }
+        search_from = start;
+    }
+    None
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -493,11 +924,51 @@ Phone Id=1
         assert_eq!(sim0[0].band_key, "n78");
         assert_eq!(sim0[0].role, "primary");
         assert_eq!(sim0[0].arfcn, Some(633984));
+        assert_eq!(sim0[0].bandwidth_khz, Some(100000));
         assert_eq!(sim0[1].band_key, "b3");
         assert_eq!(sim0[1].role, "ca_secondary");
+        assert_eq!(sim0[1].bandwidth_khz, Some(20000));
 
         let sim1 = parse_dumpsys_telephony_bands(sample, 1);
         assert_eq!(sim1.len(), 1);
         assert_eq!(sim1[0].band_key, "b7");
+    }
+
+    #[test]
+    fn extracts_non_geolocating_pci_and_signal_metrics_without_cell_ids() {
+        let sample = r#"
+Phone Id=0
+  mPhysicalChannelConfigs=[
+    {mConnectionStatus=PrimaryServing,mCellBandwidthDownlinkKhz=100000,mRat=NR,mChannelNumber=633984,mBand=78,mPhysicalCellId=42},
+    {mConnectionStatus=SecondaryServing,mCellBandwidthDownlinkKhz=20000,mRat=LTE,mChannelNumber=1300,mBand=3}
+  ]
+  CellIdentityLte:{ mCi=268435455 mPci=117 mTac=12345 mEarfcn=1300 mBands=[3] mBandwidth=20000 }
+  CellIdentityNr:{ mNci=123456789012 mPci=42 mTac=54321 mNrArfcn=633984 mBands=[78] }
+  CellSignalStrengthLte: rssi=-65 rsrp=-92 rsrq=-11 rssnr=14 cqi=10 ta=2
+  CellSignalStrengthNr: csiRsrp=2147483647 ssRsrp=-86 ssRsrq=-9 ssSinr=19
+"#;
+        let sim0 = parse_dumpsys_telephony_bands(sample, 0);
+        assert_eq!(sim0.len(), 2);
+        let nr = &sim0[0];
+        assert_eq!(nr.band_key, "n78");
+        assert_eq!(nr.pci, Some(42));
+        assert_eq!(nr.bandwidth_khz, Some(100000));
+        assert_eq!(nr.rsrp_dbm, Some(-86));
+        assert_eq!(nr.rsrq_db, Some(-9));
+        assert_eq!(nr.sinr_db, Some(19));
+
+        let lte = &sim0[1];
+        assert_eq!(lte.band_key, "b3");
+        assert_eq!(lte.pci, Some(117));
+        assert_eq!(lte.bandwidth_khz, Some(20000));
+        assert_eq!(lte.rsrp_dbm, Some(-92));
+        assert_eq!(lte.rsrq_db, Some(-11));
+        assert_eq!(lte.sinr_db, Some(14));
+
+        let serialized = serde_json::to_string(&sim0).unwrap();
+        assert!(!serialized.contains("268435455"));
+        assert!(!serialized.contains("123456789012"));
+        assert!(!serialized.contains("12345"));
+        assert!(!serialized.contains("54321"));
     }
 }

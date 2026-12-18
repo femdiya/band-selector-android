@@ -200,6 +200,16 @@ pub struct LiveChannelBand {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arfcn: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pci: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bandwidth_khz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rsrp_dbm: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rsrq_db: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sinr_db: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,8 +223,15 @@ pub struct LiveRfResult {
 pub struct DiagnosticsReport {
     pub probe: ProbeInfo,
     pub uid: u32,
+    pub gid: u32,
+    pub pid: u32,
+    pub selinux_enforce: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel_version: Option<String>,
     pub props: BTreeMap<String, String>,
     pub nodes: BTreeMap<String, String>,
+    pub modem_processes: BTreeMap<String, String>,
+    pub radio_services: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

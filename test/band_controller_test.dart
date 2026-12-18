@@ -10,9 +10,14 @@ import 'package:band_selector/state/band_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class FakeBandBackend implements BandBackendClient {
-  FakeBandBackend({this.nrSplit = false, this.deviceId = 'test-device-origin-1'});
+  FakeBandBackend({
+    this.nrSplit = false,
+    this.deviceId = 'test-device-origin-1',
+    this.rootGranted = true,
+  });
 
   final bool nrSplit;
+  final bool rootGranted;
   String? deviceId;
   final _events = StreamController<Map<dynamic, dynamic>>.broadcast();
   int setCalls = 0;
@@ -41,10 +46,93 @@ class FakeBandBackend implements BandBackendClient {
   Stream<Map<dynamic, dynamic>> get logEvents => _events.stream;
 
   @override
+  Future<Map<String, dynamic>> environmentInfo() async => {
+    'packageName': 'io.github.femdiya.bandselector',
+    'versionName': '0.1.0',
+    'versionCode': 1,
+    'targetSdk': 36,
+    'minSdk': 28,
+    'installerPackage': 'com.android.shell',
+    'processPid': 4242,
+    'processUid': 10242,
+    'appSelinuxContext': 'u:r:untrusted_app:s0',
+    'banddExists': true,
+    'banddExecutable': true,
+    'banddSizeBytes': 1234567,
+    'grantedPermissions': {'READ_PHONE_STATE': true, 'ACCESS_FINE_LOCATION': false},
+    'manufacturer': 'Xiaomi',
+    'brand': 'Xiaomi',
+    'model': '2407FPN8EG',
+    'device': 'rothko',
+    'product': 'rothko_global',
+    'board': 'rothko',
+    'hardware': 'mt6989',
+    'socManufacturer': 'Mediatek',
+    'socModel': 'MT6989',
+    'supportedAbis': ['arm64-v8a'],
+    'androidRelease': '15',
+    'sdkInt': 35,
+    'securityPatch': '2026-11-05',
+    'incremental': 'OS2.0.1.0.VNNMIXM',
+    'buildDisplay': 'AP3A.240905.015.A2',
+    'fingerprint': 'Xiaomi/rothko_global/rothko:15/AP3A.240905.015.A2/OS2.0.1.0:user/release-keys',
+    'buildType': 'user',
+    'buildTags': 'release-keys',
+    'radioVersion': 'MOLY.NR16.R1.MP5',
+    'props': {
+      'ro.mi.os.version.name': 'OS2.0',
+      'ro.mi.os.version.incremental': 'OS2.0.1.0.VNNMIXM',
+      'ro.board.platform': 'mt6989',
+      'ro.boot.slot_suffix': '_a',
+    },
+    'kernelVersion': 'Linux localhost 6.1.75-android14-11 #1 SMP PREEMPT',
+    'kernelRelease': '6.1.75-android14-11',
+    'osArch': 'aarch64',
+    'cpuCores': 8,
+    'cpuHardware': 'MT6989',
+    'ramTotalMb': 12288,
+    'ramAvailMb': 5432,
+    'lowMemory': false,
+    'storageTotalMb': 256000,
+    'storageAvailMb': 120000,
+    'uptimeSeconds': 3600,
+    'batteryPct': 84,
+    'batteryStatus': 'DISCHARGING',
+    'batteryTempC': 31.2,
+    'batteryVoltageMv': 4120,
+    'thermalStatus': 'NONE',
+    'locale': 'en-US',
+    'timeZone': 'UTC',
+    'timeZoneOffsetMinutes': 0,
+  };
+
+  @override
+  Future<Map<String, dynamic>> telephonyEnvironment() async => {
+    'hasReadPhoneState': true,
+    'hasFineLocation': false,
+    'airplaneModeOn': false,
+    'defaultDataSubId': 1,
+    'defaultVoiceSubId': 1,
+    'defaultSmsSubId': 1,
+    'phoneType': 'GSM',
+    'activeModemCount': 2,
+    'supportedModemCount': 2,
+    'simStates': {'sim1': 'READY', 'sim2': 'ABSENT'},
+    'simOperator': '26201',
+    'simOperatorName': 'Telekom.de',
+    'networkOperator': '26201',
+    'networkOperatorName': 'Telekom.de',
+    'dataNetworkType': 'NR',
+    'voiceNetworkType': 'LTE',
+  };
+
+  @override
   Future<Map<String, dynamic>> rootStatus() async => {
-    'granted': true,
-    'manager': 'Magisk',
+    'granted': rootGranted,
+    'manager': rootGranted ? 'Magisk' : 'none',
     'selinux': 'u:r:su:s0',
+    'selinuxEnforce': 'Enforcing',
+    'rootId': 'uid=0(root) gid=0(root) context=u:r:su:s0',
     if (deviceId != null) 'deviceId': deviceId,
   };
 
@@ -149,7 +237,22 @@ class FakeBandBackend implements BandBackendClient {
   ];
 
   @override
-  Future<Map<String, dynamic>> diagnostics() async => const {};
+  Future<Map<String, dynamic>> diagnostics() async => {
+    'uid': 0,
+    'gid': 0,
+    'pid': 9001,
+    'selinux_enforce': 'enforcing',
+    'kernel_version': 'Linux localhost 6.1.75',
+    'props': {
+      'ro.board.platform': 'mt6989',
+      'gsm.version.baseband': 'MOLY.NR16.R1.MP5',
+    },
+    'nodes': {
+      '/dev/socket/rild-atci': 'sock mode=0660 owner=1001:1001 ctx=u:object_r:rild_atci_socket:s0',
+    },
+    'modem_processes': {'1234': 'mtkfusionrild'},
+    'radio_services': ['android.hardware.radio.network.IRadioNetwork/slot1'],
+  };
 
   @override
   Future<List<SimSlotInfo>> getSimSlots() async => slots;
@@ -571,6 +674,67 @@ void main() {
       backend.lastResetRawRestoreCmd,
       'AT+EPBSEH="0000009A","00000081","00000045","00000001"',
     );
+  });
+
+  test('emits rich INFO & DEBUG diagnostics on init (even when root denied) and formats full header', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_diag_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    // Even when root is denied, environment/OS/ROM/telephony diagnostics are emitted.
+    final deniedBackend = FakeBandBackend(rootGranted: false);
+    addTearDown(deniedBackend.dispose);
+    final deniedCtrl = BandController(
+      backend: deniedBackend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    await deniedCtrl.initialize();
+
+    final infoEntries = logs.entriesFor(LogViewMode.info);
+    final infoMsgs = infoEntries.map((e) => e.message).toList();
+    expect(infoMsgs, containsAll(['Device & OS', 'App & Runtime', 'Root & SELinux', 'Telephony & SIM']));
+    final deviceOs = infoEntries.firstWhere((e) => e.message == 'Device & OS');
+    expect(deviceOs.fields['android'], '15 (API 35)');
+    expect(deviceOs.fields['kernel'], '6.1.75-android14-11');
+    final dbgMsgs = logs.entriesFor(LogViewMode.debug).map((e) => e.message).toList();
+    expect(dbgMsgs, containsAll(['Build & ROM details', 'Kernel, CPU & System', 'App & bandd binary', 'TelephonyManager state']));
+
+    // When root is granted, daemon diagnostics + rich header are populated.
+    final okBackend = FakeBandBackend(rootGranted: true);
+    addTearDown(okBackend.dispose);
+    final ctrl = BandController(
+      backend: okBackend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    await ctrl.initialize();
+
+    final allDbg = logs.entriesFor(LogViewMode.debug).map((e) => e.message).toList();
+    expect(allDbg, contains('Daemon runtime diagnostics'));
+    expect(allDbg, contains('Modem device nodes and SELinux labels'));
+    expect(allDbg, contains('Running modem/RIL processes'));
+
+    final header = await ctrl.buildDiagnosticsHeader();
+    expect(header, contains('[App & Runtime]'));
+    expect(header, contains('Band Selector 0.1.0+1'));
+    expect(header, contains('[Device & OS]'));
+    expect(header, contains('OS2.0 (OS2.0.1.0.VNNMIXM)'));
+    expect(header, contains('[Hardware & Kernel]'));
+    expect(header, contains('5432/12288 MB'));
+    expect(header, contains('[Root & SELinux]'));
+    expect(header, contains('[Modem & Daemon]'));
+    expect(header, contains('mtkfusionrild(1234)'));
+    expect(header, contains('[Telephony & SIM]'));
+    expect(header, contains('dataRat=NR'));
+    expect(header, contains('[Active State & Snapshot]'));
   });
 }
 

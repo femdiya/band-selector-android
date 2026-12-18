@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::backend::{
-    collect_live_rf_from_dumpsys, current_uid, probe_device_nodes, BackendError, ModemBackend,
+    build_diagnostics_report, collect_live_rf_from_dumpsys, BackendError, ModemBackend,
 };
 use crate::catalog::{make_band_entry, rat_label};
 use crate::protocol::{
-    BandEntry, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode, LiveChannelBand,
-    LiveRfResult, PersistenceKind, ProbeInfo, RatFamilyState,
+    emit_log, BandEntry, BandSelection, BandsSnapshot, DiagnosticsReport, ErrorCode,
+    LiveChannelBand, LiveRfResult, LogLevel, PersistenceKind, ProbeInfo, RatFamilyState,
 };
 use crate::safety::{read_selinux_context, validate_write, verify_roundtrip};
 
@@ -442,6 +442,11 @@ pub fn decode_nas_rf_band_info(tlvs: &[(u8, Vec<u8>)]) -> Vec<LiveChannelBand> {
                             "ca_secondary".to_string()
                         },
                         arfcn: Some(arfcn),
+                        pci: None,
+                        bandwidth_khz: None,
+                        rsrp_dbm: None,
+                        rsrq_db: None,
+                        sinr_db: None,
                     });
                 }
             }
@@ -654,6 +659,14 @@ impl QualcommBackend {
     }
 
     fn bind_slot(&mut self, slot: u8) -> Result<(), BackendError> {
+        let mut f = BTreeMap::new();
+        f.insert("slot".into(), slot.to_string());
+        emit_log(
+            LogLevel::Debug,
+            "bandd.qmi",
+            "Binding QMI NAS/DMS subscription slot",
+            Some(f),
+        );
         let t = self.ensure_transport()?;
         t.transact(QMI_SVC_NAS, QMI_NAS_BIND_SUB, &[(0x01, vec![slot])])
             .map_err(|mut e| {
@@ -784,6 +797,16 @@ impl ModemBackend for QualcommBackend {
                 if let Ok(tlvs) = t.transact(QMI_SVC_NAS, QMI_NAS_GET_RF_BAND_INFO, &[]) {
                     let channels = decode_nas_rf_band_info(&tlvs);
                     if !channels.is_empty() {
+                        let mut f = BTreeMap::new();
+                        f.insert("slot".into(), slot.to_string());
+                        f.insert("source".into(), "qmi_nas_0x0031".into());
+                        f.insert("channels".into(), channels.len().to_string());
+                        emit_log(
+                            LogLevel::Debug,
+                            "bandd.qmi",
+                            "Live RF read from QMI NAS 0x0031",
+                            Some(f),
+                        );
                         return Ok(LiveRfResult {
                             slot,
                             source: "qmi_nas_0x0031".to_string(),
@@ -793,16 +816,17 @@ impl ModemBackend for QualcommBackend {
                 }
             }
         }
+        emit_log(
+            LogLevel::Debug,
+            "bandd.qmi",
+            "QMI NAS 0x0031 returned no channels; falling back to dumpsys",
+            None,
+        );
         collect_live_rf_from_dumpsys(slot)
     }
 
     fn diagnostics(&mut self) -> Result<DiagnosticsReport, BackendError> {
-        Ok(DiagnosticsReport {
-            probe: self.probe(),
-            uid: current_uid(),
-            props: self.props.clone(),
-            nodes: probe_device_nodes(),
-        })
+        Ok(build_diagnostics_report(self.probe(), &self.props))
     }
 }
 
@@ -1076,6 +1100,20 @@ impl QrtrSocketTransport {
                 "QRTR control port lookup found no QMI NAS service.",
             ));
         }
+        let mut f = BTreeMap::new();
+        f.insert("local_node".into(), local_node.to_string());
+        if let Some((n, p)) = transport.services.get(&QMI_SVC_DMS) {
+            f.insert("dms".into(), format!("{n}:{p}"));
+        }
+        if let Some((n, p)) = transport.services.get(&QMI_SVC_NAS) {
+            f.insert("nas".into(), format!("{n}:{p}"));
+        }
+        emit_log(
+            LogLevel::Debug,
+            "bandd.qmi",
+            "Opened QRTR socket and discovered QMI services",
+            Some(f),
+        );
         Ok(transport)
     }
 }
@@ -1170,6 +1208,17 @@ impl QmiTransport for QrtrSocketTransport {
                 continue;
             }
             let decoded = decode_qmi_sdu(packet)?;
+            let mut f = BTreeMap::new();
+            f.insert("svc".into(), service_id.to_string());
+            f.insert("msg_id".into(), format!("0x{msg_id:04X}"));
+            f.insert("tx_tlvs".into(), tlvs.len().to_string());
+            f.insert("rx_tlvs".into(), decoded.tlvs.len().to_string());
+            emit_log(
+                LogLevel::Debug,
+                "bandd.qmi",
+                "QMI transaction completed",
+                Some(f),
+            );
             return Ok(decoded.tlvs);
         }
     }

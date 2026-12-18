@@ -46,27 +46,38 @@ class LogStore extends ChangeNotifier {
     _exportDir = Directory('${baseExportDir.path}${Platform.pathSeparator}exports');
     await _exportDir!.create(recursive: true);
 
+    final loadedCount = await _loadPersistedFiles();
     _initialized = true;
-    info('log_store', 'Background DEBUG + INFO logging initialized');
+    info(
+      'log_store',
+      'New app session started',
+      loadedCount > 0 ? {'loaded_previous': loadedCount.toString()} : const {},
+    );
   }
 
-  List<LogEntry> entriesFor(LogViewMode mode, {String query = ''}) {
-    final q = query.trim().toLowerCase();
+  List<LogEntry> entriesFor(LogViewMode mode) {
     return _entries
-        .where((e) {
-          if (mode == LogViewMode.info && e.level == LogLevel.debug) {
-            return false;
-          }
-          if (q.isEmpty) return true;
-          return e.message.toLowerCase().contains(q) ||
-              e.source.toLowerCase().contains(q) ||
-              e.fields.entries.any(
-                (kv) =>
-                    kv.key.toLowerCase().contains(q) ||
-                    kv.value.toLowerCase().contains(q),
-              );
-        })
+        .where((e) => mode != LogViewMode.info || e.level != LogLevel.debug)
         .toList(growable: false);
+  }
+
+  Future<void> clear() async {
+    _entries.clear();
+    notifyListeners();
+    final op = _writeQueue
+        .then((_) async {
+          final cur = _currentFile;
+          if (cur != null && await cur.exists()) {
+            await cur.delete();
+          }
+          final prev = _prevFile;
+          if (prev != null && await prev.exists()) {
+            await prev.delete();
+          }
+        })
+        .catchError((Object _) {});
+    _writeQueue = op;
+    await op;
   }
 
   int get totalCount => _entries.length;
@@ -93,21 +104,14 @@ class LogStore extends ChangeNotifier {
     Map<String, String> fields = const {},
     DateTime? timestamp,
   ]) {
-    final sanitizedFields = <String, String>{};
-    for (final e in fields.entries) {
-      final combined = PiiRedactor.redact('${e.key}=${e.value}');
-      final idx = combined.indexOf('=');
-      sanitizedFields[e.key] = idx >= 0
-          ? combined.substring(idx + 1)
-          : PiiRedactor.redact(e.value);
-    }
-
-    final entry = LogEntry(
-      timestamp: (timestamp ?? DateTime.now()).toUtc(),
-      level: level,
-      source: src,
-      message: PiiRedactor.redact(msg),
-      fields: Map.unmodifiable(sanitizedFields),
+    final entry = _sanitizeEntry(
+      LogEntry(
+        timestamp: (timestamp ?? DateTime.now()).toUtc(),
+        level: level,
+        source: src,
+        message: msg,
+        fields: fields,
+      ),
     );
 
     if (_entries.length >= maxInMemoryEntries) {
@@ -120,6 +124,45 @@ class LogStore extends ChangeNotifier {
     _writeQueue = _writeQueue.then((_) => _appendWithRotation(line)).catchError(
       (Object _) {},
     );
+  }
+
+  LogEntry _sanitizeEntry(LogEntry raw) {
+    final sanitizedFields = <String, String>{};
+    for (final e in raw.fields.entries) {
+      final combined = PiiRedactor.redact('${e.key}=${e.value}');
+      final idx = combined.indexOf('=');
+      sanitizedFields[e.key] = idx >= 0
+          ? combined.substring(idx + 1)
+          : PiiRedactor.redact(e.value);
+    }
+    return LogEntry(
+      timestamp: raw.timestamp,
+      level: raw.level,
+      source: raw.source,
+      message: PiiRedactor.redact(raw.message),
+      fields: Map.unmodifiable(sanitizedFields),
+    );
+  }
+
+  Future<int> _loadPersistedFiles() async {
+    var count = 0;
+    for (final file in [_prevFile, _currentFile]) {
+      if (file == null) continue;
+      try {
+        if (!await file.exists()) continue;
+        final lines = await file.readAsLines();
+        for (final line in lines) {
+          final parsed = LogEntry.tryParseLine(line);
+          if (parsed == null) continue;
+          if (_entries.length >= maxInMemoryEntries) {
+            _entries.removeFirst();
+          }
+          _entries.addLast(_sanitizeEntry(parsed));
+          count++;
+        }
+      } catch (_) {}
+    }
+    return count;
   }
 
   void logFromEvent(Map<dynamic, dynamic> rawEvent) {

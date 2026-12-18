@@ -219,6 +219,11 @@ class LiveChannelBand {
     required this.code,
     required this.role,
     this.arfcn,
+    this.pci,
+    this.bandwidthKhz,
+    this.rsrpDbm,
+    this.rsrqDb,
+    this.sinrDb,
   });
 
   final String rat;
@@ -226,6 +231,11 @@ class LiveChannelBand {
   final String code;
   final String role;
   final int? arfcn;
+  final int? pci;
+  final int? bandwidthKhz;
+  final int? rsrpDbm;
+  final int? rsrqDb;
+  final int? sinrDb;
 
   factory LiveChannelBand.fromJson(Map<String, dynamic> json) {
     return LiveChannelBand(
@@ -234,6 +244,11 @@ class LiveChannelBand {
       code: json['code'] as String? ?? '',
       role: json['role'] as String? ?? 'primary',
       arfcn: (json['arfcn'] as num?)?.toInt(),
+      pci: (json['pci'] as num?)?.toInt(),
+      bandwidthKhz: (json['bandwidth_khz'] as num?)?.toInt(),
+      rsrpDbm: (json['rsrp_dbm'] as num?)?.toInt(),
+      rsrqDb: (json['rsrq_db'] as num?)?.toInt(),
+      sinrDb: (json['sinr_db'] as num?)?.toInt(),
     );
   }
 }
@@ -333,11 +348,129 @@ class LogEntry {
   String formattedLine() {
     final ts = timestamp.toUtc().toIso8601String();
     final lvl = logLevelLabel(level);
+    final cleanMsg = _normalizeSingleLine(message);
     if (fields.isEmpty) {
-      return '$ts [$lvl] [$source] $message';
+      return '$ts [$lvl] [$source] $cleanMsg';
     }
-    final kv = fields.entries.map((e) => '${e.key}=${e.value}').join(' ');
-    return '$ts [$lvl] [$source] $message | $kv';
+    final kv = fields.entries
+        .map((e) => '${e.key}=${_formatFieldValue(e.value)}')
+        .join(' ');
+    return '$ts [$lvl] [$source] $cleanMsg | $kv';
+  }
+
+  static final RegExp _lineHeaderRe = RegExp(
+    r'^(\S+)\s+\[(INFO|WARN|ERROR|DEBUG)\]\s+\[([^\]]+)\]\s?(.*)$',
+  );
+
+  static LogEntry? tryParseLine(String rawLine) {
+    final line = rawLine.trimRight();
+    if (line.trim().isEmpty) return null;
+
+    final match = _lineHeaderRe.firstMatch(line);
+    if (match == null) return null;
+
+    final ts = DateTime.tryParse(match.group(1)!)?.toUtc();
+    if (ts == null) return null;
+
+    final level = logLevelFromWire(match.group(2));
+    final source = match.group(3) ?? 'unknown';
+    final rest = match.group(4) ?? '';
+
+    var message = rest;
+    var fields = const <String, String>{};
+    final sepIdx = rest.lastIndexOf(' | ');
+    if (sepIdx >= 0) {
+      final candidateKv = rest.substring(sepIdx + 3).trim();
+      final parsed = _parseFields(candidateKv);
+      if (parsed.isNotEmpty) {
+        message = rest.substring(0, sepIdx);
+        fields = Map.unmodifiable(parsed);
+      }
+    }
+
+    return LogEntry(
+      timestamp: ts,
+      level: level,
+      source: source,
+      message: message,
+      fields: fields,
+    );
+  }
+
+  static String _normalizeSingleLine(String text) =>
+      text.replaceAll('\r\n', ' ').replaceAll('\r', ' ').replaceAll('\n', ' ');
+
+  static String _formatFieldValue(String raw) {
+    final v = _normalizeSingleLine(raw);
+    final needsQuote =
+        v.isEmpty ||
+        v.contains(' ') ||
+        v.contains('\t') ||
+        v.contains('"') ||
+        v.contains('=') ||
+        v.contains('\\');
+    if (!needsQuote) return v;
+    final escaped = v.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+    return '"$escaped"';
+  }
+
+  static Map<String, String> _parseFields(String input) {
+    final out = <String, String>{};
+    var i = 0;
+    String? lastKey;
+
+    while (i < input.length) {
+      while (i < input.length && input[i] == ' ') {
+        i++;
+      }
+      if (i >= input.length) break;
+
+      final eqIdx = input.indexOf('=', i);
+      final spaceIdx = input.indexOf(' ', i);
+      if (eqIdx == -1 || (spaceIdx != -1 && spaceIdx < eqIdx)) {
+        final end = spaceIdx == -1 ? input.length : spaceIdx;
+        final token = input.substring(i, end);
+        if (lastKey != null && token.isNotEmpty) {
+          out[lastKey] = '${out[lastKey]} $token';
+        }
+        i = end;
+        continue;
+      }
+
+      final key = input.substring(i, eqIdx);
+      if (key.isEmpty || key.contains(' ') || key.contains('"')) {
+        return const {};
+      }
+      i = eqIdx + 1;
+      String value;
+      if (i < input.length && input[i] == '"') {
+        i++;
+        final sb = StringBuffer();
+        while (i < input.length) {
+          final ch = input[i];
+          if (ch == '\\' && i + 1 < input.length) {
+            sb.write(input[i + 1]);
+            i += 2;
+            continue;
+          }
+          if (ch == '"') {
+            i++;
+            break;
+          }
+          sb.write(ch);
+          i++;
+        }
+        value = sb.toString();
+      } else {
+        final nextSpace = input.indexOf(' ', i);
+        final end = nextSpace == -1 ? input.length : nextSpace;
+        value = input.substring(i, end);
+        i = end;
+      }
+      out[key] = value;
+      lastKey = key;
+    }
+    return out;
   }
 }
 

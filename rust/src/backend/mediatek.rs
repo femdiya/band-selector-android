@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::backend::{
-    collect_live_rf_from_dumpsys, current_uid, probe_device_nodes, BackendError, ModemBackend,
+    build_diagnostics_report, collect_live_rf_from_dumpsys, BackendError, ModemBackend,
 };
 use crate::catalog::{make_band_entry, rat_label};
 use crate::protocol::{
@@ -702,6 +702,17 @@ impl MediaTekBackend {
                     cap_chunks[3].max(cur_chunks[3]),
                 ];
                 self.use_legacy_epbse = false;
+                let mut f = BTreeMap::new();
+                f.insert("slot".into(), slot.to_string());
+                f.insert("mode".into(), "AT+EPBSEH".into());
+                f.insert("transport".into(), tname.clone());
+                f.insert("chunks".into(), format!("{chunk_counts:?}"));
+                emit_log(
+                    LogLevel::Debug,
+                    "bandd.mtk",
+                    "Queried MTK band state via hex AT+EPBSEH",
+                    Some(f),
+                );
                 let snapshot = BandsSnapshot {
                     backend: "mediatek_at".to_string(),
                     transport: tname,
@@ -724,6 +735,16 @@ impl MediaTekBackend {
         let cur_sel = decode_epbse_selection(&cur_masks);
         let sup_sel = merge_band_selections(&cap_sel, &cur_sel);
         self.use_legacy_epbse = true;
+        let mut f = BTreeMap::new();
+        f.insert("slot".into(), slot.to_string());
+        f.insert("mode".into(), "AT+EPBSE".into());
+        f.insert("transport".into(), tname.clone());
+        emit_log(
+            LogLevel::Debug,
+            "bandd.mtk",
+            "Queried MTK band state via legacy AT+EPBSE",
+            Some(f),
+        );
         let snapshot = BandsSnapshot {
             backend: "mediatek_at_legacy".to_string(),
             transport: tname,
@@ -948,12 +969,7 @@ impl ModemBackend for MediaTekBackend {
     }
 
     fn diagnostics(&mut self) -> Result<DiagnosticsReport, BackendError> {
-        Ok(DiagnosticsReport {
-            probe: self.probe(),
-            uid: current_uid(),
-            props: self.props.clone(),
-            nodes: probe_device_nodes(),
-        })
+        Ok(build_diagnostics_report(self.probe(), &self.props))
     }
 }
 
@@ -1045,6 +1061,15 @@ fn open_mediatek_transport(
             Ok(stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                let mut f = BTreeMap::new();
+                f.insert("slot".into(), slot.to_string());
+                f.insert("channel".into(), sock_path.to_string());
+                emit_log(
+                    LogLevel::Debug,
+                    "bandd.mtk",
+                    "Opened MTK AT socket transport",
+                    Some(f),
+                );
                 return Ok(Box::new(UnixAtTransport::Socket {
                     path: sock_path.to_string(),
                     stream,
@@ -1058,7 +1083,18 @@ fn open_mediatek_transport(
 
     if let Some(ptty) = plan.ptty {
         match open_serial_at(ptty) {
-            Ok(t) => return Ok(t),
+            Ok(t) => {
+                let mut f = BTreeMap::new();
+                f.insert("slot".into(), slot.to_string());
+                f.insert("channel".into(), ptty.to_string());
+                emit_log(
+                    LogLevel::Debug,
+                    "bandd.mtk",
+                    "Opened MTK AT ptty transport",
+                    Some(f),
+                );
+                return Ok(t);
+            }
             Err(e) => errors.push(format!("{ptty}: {}", e.message)),
         }
     }
@@ -1078,12 +1114,33 @@ fn open_mediatek_transport(
                     continue;
                 }
                 match open_serial_at(&cand) {
-                    Ok(t) => return Ok(t),
+                    Ok(t) => {
+                        let mut f = BTreeMap::new();
+                        f.insert("slot".into(), slot.to_string());
+                        f.insert("channel".into(), cand);
+                        emit_log(
+                            LogLevel::Debug,
+                            "bandd.mtk",
+                            "Opened MTK ttyC AT transport",
+                            Some(f),
+                        );
+                        return Ok(t);
+                    }
                     Err(e) => errors.push(format!("{cand}: {}", e.message)),
                 }
             }
         }
     }
+
+    let mut f = BTreeMap::new();
+    f.insert("slot".into(), slot.to_string());
+    f.insert("errors".into(), errors.join("; "));
+    emit_log(
+        LogLevel::Debug,
+        "bandd.mtk",
+        "All direct MTK AT channels failed; OEM bridge required",
+        Some(f),
+    );
 
     Err(BackendError::new(
         ErrorCode::TransportRequiresOemBridge,
@@ -1187,7 +1244,7 @@ impl AtTransport for UnixAtTransport {
         let payload = format!("{cmd}\r");
         let path = self.transport_name().to_string();
         let deadline = Instant::now() + Duration::from_secs(3);
-        match self {
+        let res = match self {
             Self::Socket { stream, .. } => {
                 stream
                     .write_all(payload.as_bytes())
@@ -1199,7 +1256,21 @@ impl AtTransport for UnixAtTransport {
                 write_all_fd_with_deadline(file, &path, cmd, payload.as_bytes(), deadline)?;
                 read_at_fd_with_deadline(file, &path, cmd, deadline)
             }
+        };
+        let mut f = BTreeMap::new();
+        f.insert("channel".into(), path);
+        f.insert("tx".into(), cmd.to_string());
+        match &res {
+            Ok(lines) => {
+                f.insert("rx".into(), lines.join(" | "));
+                emit_log(LogLevel::Debug, "bandd.at", "AT exchange OK", Some(f));
+            }
+            Err(err) => {
+                f.insert("err".into(), err.message.clone());
+                emit_log(LogLevel::Debug, "bandd.at", "AT exchange failed", Some(f));
+            }
         }
+        res
     }
 }
 
