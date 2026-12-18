@@ -38,7 +38,7 @@ Enumerates hardware-supported cellular bands across GSM, UMTS/WCDMA, CDMA/EVDO, 
 ### Prerequisites
 
 - Flutter 3.50+ / Dart 3.14+
-- Android SDK (`compileSdk 36`, `minSdk 28`) & **NDK `28.2.13676358`** (`ANDROID_NDK_HOME` pointing to NDK `28.2.13676358`)
+- Android SDK (`compileSdk 36`, `minSdk 28`) & **NDK `30.0.16248370`** (`ANDROID_NDK_HOME` pointing to NDK `30.0.16248370`)
 - Visual Studio 2022/2026 C++ Build Tools + Rust MSVC toolchain (`rustup target add aarch64-linux-android`)
 - `cargo-ndk` (`cargo install cargo-ndk --locked`)
 

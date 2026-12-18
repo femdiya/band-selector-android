@@ -22,7 +22,7 @@ if (keystorePropertiesFile.exists()) {
 android {
     namespace = "io.github.femdiya.bandselector"
     compileSdk = 36
-    ndkVersion = "28.2.13676358"
+    ndkVersion = "30.0.16248370"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -110,7 +110,7 @@ val buildRustDaemon by tasks.registering {
         ?: System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }
         ?: "${System.getProperty("user.home")}/AppData/Local/Android/Sdk"
     val ndkPath = System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }
-        ?: File(sdkRoot, "ndk/28.2.13676358").absolutePath
+        ?: File(sdkRoot, "ndk/30.0.16248370").absolutePath
 
     doLast {
         val isWindows = System.getProperty("os.name").lowercase().contains("win")

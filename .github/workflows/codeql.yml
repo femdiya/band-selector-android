@@ -3,14 +3,108 @@ name: CodeQL
 on:
   push:
     branches: [main]
+    paths:
+      - "rust/**"
+      - "android/**"
+      - "pubspec.yaml"
+      - "pubspec.lock"
+      - ".github/workflows/codeql.yml"
+      - ".github/codeql/**"
   pull_request:
     branches: [main]
+    paths:
+      - "rust/**"
+      - "android/**"
+      - "pubspec.yaml"
+      - "pubspec.lock"
+      - ".github/workflows/codeql.yml"
+      - ".github/codeql/**"
   schedule:
     - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect CodeQL Languages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+      has-targets: ${{ steps.detect.outputs.has-targets }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Determine changed languages
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          RUN_RUST=false
+          RUN_KOTLIN=false
+
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            RUN_RUST=true
+            RUN_KOTLIN=true
+          else
+            if [ "${EVENT_NAME}" = "pull_request" ]; then
+              BASE="${PR_BASE_SHA}"
+              TARGET="HEAD"
+            else
+              BASE="${BEFORE_SHA}"
+              TARGET="${HEAD_SHA}"
+            fi
+
+            if [ -z "${BASE}" ] || [[ "${BASE}" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+              RUN_RUST=true
+              RUN_KOTLIN=true
+            else
+              CHANGED="$(git diff --name-only "${BASE}" "${TARGET}")"
+              if printf '%s\n' "${CHANGED}" | grep -Eq '^(\.github/workflows/codeql\.yml|\.github/codeql/)'; then
+                RUN_RUST=true
+                RUN_KOTLIN=true
+              else
+                if printf '%s\n' "${CHANGED}" | grep -Eq '^rust/'; then
+                  RUN_RUST=true
+                fi
+                if printf '%s\n' "${CHANGED}" | grep -Eq '^(android/|pubspec\.yaml$|pubspec\.lock$)'; then
+                  RUN_KOTLIN=true
+                fi
+              fi
+            fi
+          fi
+
+          ITEMS=()
+          if [ "${RUN_RUST}" = "true" ]; then
+            ITEMS+=('{"language":"rust","build-mode":"none"}')
+          fi
+          if [ "${RUN_KOTLIN}" = "true" ]; then
+            ITEMS+=('{"language":"java-kotlin","build-mode":"manual"}')
+          fi
+
+          if [ "${#ITEMS[@]}" -eq 0 ]; then
+            echo "has-targets=false" >> "${GITHUB_OUTPUT}"
+            echo "matrix=[]" >> "${GITHUB_OUTPUT}"
+          else
+            MATRIX="[$(IFS=,; echo "${ITEMS[*]}")]"
+            echo "has-targets=true" >> "${GITHUB_OUTPUT}"
+            echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
+          fi
+
   analyze:
     name: Analyze (${{ matrix.language }})
+    needs: changes
+    if: needs.changes.outputs.has-targets == 'true'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -20,11 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - language: rust
-            build-mode: none
-          - language: java-kotlin
-            build-mode: manual
+        include: ${{ fromJson(needs.changes.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v7
@@ -38,22 +128,26 @@ jobs:
           build-mode: ${{ matrix.build-mode }}
           config-file: .github/codeql/codeql-config.yml
 
-      - name: Setup Android & Kotlin build for CodeQL
+      - name: Setup Java 21 for CodeQL
         if: matrix.language == 'java-kotlin'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Android SDK
-        if: matrix.language == 'java-kotlin'
-        uses: android-actions/setup-android@v4
-
       - name: Setup Flutter
         if: matrix.language == 'java-kotlin'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
+          pub-cache-key: flutter-pub-:os:-:channel:-:version:-:arch:-${{ hashFiles('pubspec.lock') }}
+
+      - name: Setup Gradle cache
+        if: matrix.language == 'java-kotlin'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Build Kotlin sources
         if: matrix.language == 'java-kotlin'
@@ -61,9 +155,9 @@ jobs:
           BANDD_SKIP_RUST: "true"
         run: |
           flutter pub get
-          flutter build apk --debug --config-only
+          flutter build apk --release --config-only --no-pub
           cd android
-          ./gradlew :app:compileDebugKotlin -Pbandd.skipRust=true
+          ./gradlew :app:compileReleaseKotlin --rerun -Pbandd.skipRust=true -Ptarget-platform=android-arm64
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
