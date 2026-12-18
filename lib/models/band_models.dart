@@ -256,6 +256,43 @@ class LiveChannelBand {
   }
 }
 
+class PhonePermissionStatus {
+  const PhonePermissionStatus({
+    this.granted = false,
+    this.prompted = false,
+    this.permanentlyDenied = false,
+    this.bannerDismissed = false,
+  });
+
+  final bool granted;
+  final bool prompted;
+  final bool permanentlyDenied;
+  final bool bannerDismissed;
+
+  factory PhonePermissionStatus.fromJson(Map<String, dynamic> json) {
+    return PhonePermissionStatus(
+      granted: json['granted'] as bool? ?? false,
+      prompted: json['prompted'] as bool? ?? false,
+      permanentlyDenied: json['permanentlyDenied'] as bool? ?? false,
+      bannerDismissed: json['bannerDismissed'] as bool? ?? false,
+    );
+  }
+
+  PhonePermissionStatus copyWith({
+    bool? granted,
+    bool? prompted,
+    bool? permanentlyDenied,
+    bool? bannerDismissed,
+  }) {
+    return PhonePermissionStatus(
+      granted: granted ?? this.granted,
+      prompted: prompted ?? this.prompted,
+      permanentlyDenied: permanentlyDenied ?? this.permanentlyDenied,
+      bannerDismissed: bannerDismissed ?? this.bannerDismissed,
+    );
+  }
+}
+
 class SimSlotInfo {
   const SimSlotInfo({
     required this.slot,

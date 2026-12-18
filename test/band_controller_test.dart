@@ -22,6 +22,15 @@ class FakeBandBackend implements BandBackendClient {
   final _events = StreamController<Map<dynamic, dynamic>>.broadcast();
   int setCalls = 0;
   int resetCalls = 0;
+  int requestPhonePermissionCalls = 0;
+  int dismissBannerCalls = 0;
+  int openSettingsCalls = 0;
+  final List<String> callOrder = [];
+  PhonePermissionStatus phoneStatus = const PhonePermissionStatus(
+    granted: true,
+    prompted: true,
+  );
+  PhonePermissionStatus Function()? onRequestPhonePermission;
   int? lastSetSlot;
   String? lastResetRawRestoreCmd;
   int? lastResetAllowedNetworkTypes;
@@ -62,7 +71,7 @@ class FakeBandBackend implements BandBackendClient {
     'banddExists': true,
     'banddExecutable': true,
     'banddSizeBytes': 1234567,
-    'grantedPermissions': {'READ_PHONE_STATE': true, 'ACCESS_FINE_LOCATION': false},
+    'grantedPermissions': {'READ_PHONE_STATE': phoneStatus.granted},
     'manufacturer': 'Xiaomi',
     'brand': 'Xiaomi',
     'model': '2407FPN8EG',
@@ -111,8 +120,7 @@ class FakeBandBackend implements BandBackendClient {
 
   @override
   Future<Map<String, dynamic>> telephonyEnvironment() async => {
-    'hasReadPhoneState': true,
-    'hasFineLocation': false,
+    'hasReadPhoneState': phoneStatus.granted,
     'airplaneModeOn': false,
     'defaultDataSubId': 1,
     'defaultVoiceSubId': 1,
@@ -125,19 +133,22 @@ class FakeBandBackend implements BandBackendClient {
     'simOperatorName': 'Telekom.de',
     'networkOperator': '26201',
     'networkOperatorName': 'Telekom.de',
-    'dataNetworkType': 'NR',
-    'voiceNetworkType': 'LTE',
+    'dataNetworkType': phoneStatus.granted ? 'NR' : 'permission_denied',
+    'voiceNetworkType': phoneStatus.granted ? 'LTE' : 'permission_denied',
   };
 
   @override
-  Future<Map<String, dynamic>> rootStatus() async => {
-    'granted': rootGranted,
-    'manager': rootGranted ? 'Magisk' : 'none',
-    'selinux': 'u:r:su:s0',
-    'selinuxEnforce': 'Enforcing',
-    'rootId': 'uid=0(root) gid=0(root) context=u:r:su:s0',
-    if (deviceId != null) 'deviceId': deviceId,
-  };
+  Future<Map<String, dynamic>> rootStatus() async {
+    callOrder.add('rootStatus');
+    return {
+      'granted': rootGranted,
+      'manager': rootGranted ? 'Magisk' : 'none',
+      'selinux': 'u:r:su:s0',
+      'selinuxEnforce': 'Enforcing',
+      'rootId': 'uid=0(root) gid=0(root) context=u:r:su:s0',
+      if (deviceId != null) 'deviceId': deviceId,
+    };
+  }
 
   @override
   Future<void> start() async {
@@ -266,6 +277,34 @@ class FakeBandBackend implements BandBackendClient {
 
   @override
   Future<List<SimSlotInfo>> getSimSlots() async => slots;
+
+  @override
+  Future<PhonePermissionStatus> phonePermissionStatus() async {
+    callOrder.add('phonePermissionStatus');
+    return phoneStatus;
+  }
+
+  @override
+  Future<PhonePermissionStatus> requestPhonePermission() async {
+    callOrder.add('requestPhonePermission');
+    requestPhonePermissionCalls++;
+    if (onRequestPhonePermission != null) {
+      phoneStatus = onRequestPhonePermission!();
+    }
+    return phoneStatus;
+  }
+
+  @override
+  Future<void> dismissPhonePermissionBanner() async {
+    dismissBannerCalls++;
+    phoneStatus = phoneStatus.copyWith(bannerDismissed: true);
+  }
+
+  @override
+  Future<bool> openAppSettings() async {
+    openSettingsCalls++;
+    return true;
+  }
 
   @override
   Future<void> launchServiceMode(String component) async {}
@@ -848,6 +887,194 @@ void main() {
     ctrlLegacy.setReadOnlyMode(false);
     expect(await ctrlLegacy.resetToStock(expectedSlot: 0), isTrue);
     expect(backend.lastResetAllowedNetworkTypes, isNull);
+  });
+
+  test('prompts for Phone permission once after root grant and refreshes telemetry on grant', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_phone_grant_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final backend = FakeBandBackend(rootGranted: true)
+      ..phoneStatus = const PhonePermissionStatus(granted: false, prompted: false);
+    backend.onRequestPhonePermission = () {
+      backend.slots = const [
+        SimSlotInfo(
+          slot: 0,
+          subscriptionId: 1,
+          displayName: 'Carrier A',
+          carrierName: 'Carrier A',
+          mcc: '262',
+          mnc: '01',
+        ),
+      ];
+      return const PhonePermissionStatus(granted: true, prompted: true);
+    };
+    addTearDown(backend.dispose);
+
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    addTearDown(ctrl.dispose);
+
+    await ctrl.initialize();
+    expect(backend.requestPhonePermissionCalls, 1);
+    expect(
+      backend.callOrder.indexOf('rootStatus'),
+      lessThan(backend.callOrder.indexOf('requestPhonePermission')),
+    );
+    expect(ctrl.phonePermission.granted, isTrue);
+    expect(ctrl.showPhonePermissionBanner, isFalse);
+    expect(ctrl.simSlots.single.displayName, 'Carrier A');
+    final header = await ctrl.buildDiagnosticsHeader();
+    expect(header, contains('READ_PHONE_STATE=true'));
+    expect(header, isNot(contains('ACCESS_FINE_LOCATION')));
+  });
+
+  test('does not auto-prompt when root is denied', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_phone_noroot_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final backend = FakeBandBackend(rootGranted: false)
+      ..phoneStatus = const PhonePermissionStatus(granted: false, prompted: false);
+    addTearDown(backend.dispose);
+
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    addTearDown(ctrl.dispose);
+
+    await ctrl.initialize();
+    expect(backend.requestPhonePermissionCalls, 0);
+    expect(ctrl.showPhonePermissionBanner, isFalse);
+  });
+
+  test('handles denied repeat launch, banner dismissal, settings fallback, and resume refresh', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_phone_deny_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    final backend = FakeBandBackend(rootGranted: true)
+      ..phoneStatus = const PhonePermissionStatus(
+        granted: false,
+        prompted: true,
+        permanentlyDenied: false,
+        bannerDismissed: false,
+      )
+      ..slots = const [
+        SimSlotInfo(
+          slot: 0,
+          subscriptionId: -1,
+          displayName: '',
+          carrierName: '',
+          mcc: '',
+          mnc: '',
+        ),
+        SimSlotInfo(
+          slot: 1,
+          subscriptionId: -1,
+          displayName: '',
+          carrierName: '',
+          mcc: '',
+          mnc: '',
+        ),
+      ];
+    backend.onRequestPhonePermission = () => const PhonePermissionStatus(
+      granted: false,
+      prompted: true,
+      permanentlyDenied: true,
+      bannerDismissed: false,
+    );
+    addTearDown(backend.dispose);
+
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    addTearDown(ctrl.dispose);
+
+    await ctrl.initialize();
+    expect(backend.requestPhonePermissionCalls, 0);
+    expect(ctrl.showPhonePermissionBanner, isTrue);
+
+    // First banner action re-prompts; second sees permanentlyDenied and opens Settings.
+    await ctrl.requestPhonePermissionFromBanner();
+    expect(backend.requestPhonePermissionCalls, 1);
+    expect(backend.openSettingsCalls, 0);
+    expect(ctrl.phonePermission.permanentlyDenied, isTrue);
+
+    await ctrl.requestPhonePermissionFromBanner();
+    expect(backend.requestPhonePermissionCalls, 1);
+    expect(backend.openSettingsCalls, 1);
+
+    // User grants permission externally in Android Settings and returns to app.
+    backend.phoneStatus = const PhonePermissionStatus(
+      granted: true,
+      prompted: true,
+      permanentlyDenied: false,
+      bannerDismissed: false,
+    );
+    backend.slots = const [
+      SimSlotInfo(
+        slot: 0,
+        subscriptionId: 1,
+        displayName: 'Alpha',
+        carrierName: 'Alpha',
+        mcc: '262',
+        mnc: '01',
+      ),
+      SimSlotInfo(
+        slot: 1,
+        subscriptionId: 2,
+        displayName: 'Beta',
+        carrierName: 'Beta',
+        mcc: '262',
+        mnc: '02',
+      ),
+    ];
+    await ctrl.refreshPhonePermissionOnResume();
+    expect(ctrl.phonePermission.granted, isTrue);
+    expect(ctrl.showPhonePermissionBanner, isFalse);
+    expect(ctrl.simSlots.first.displayName, 'Alpha');
+
+    // Dismissal hides banner and persists via backend.
+    backend.phoneStatus = const PhonePermissionStatus(
+      granted: false,
+      prompted: true,
+      permanentlyDenied: false,
+      bannerDismissed: false,
+    );
+    await ctrl.refreshPhonePermissionOnResume();
+    expect(ctrl.showPhonePermissionBanner, isTrue);
+    await ctrl.dismissPhonePermissionBanner();
+    expect(backend.dismissBannerCalls, 1);
+    expect(ctrl.showPhonePermissionBanner, isFalse);
   });
 }
 

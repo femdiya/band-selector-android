@@ -32,6 +32,10 @@ abstract class BandBackendClient {
   Future<List<LiveChannelBand>> liveRf(int slot);
   Future<Map<String, dynamic>> diagnostics();
   Future<List<SimSlotInfo>> getSimSlots();
+  Future<PhonePermissionStatus> phonePermissionStatus();
+  Future<PhonePermissionStatus> requestPhonePermission();
+  Future<void> dismissPhonePermissionBanner();
+  Future<bool> openAppSettings();
   Future<void> launchServiceMode(String component);
   Future<Map<String, dynamic>> probeOemMtkService(int slot);
 }
@@ -156,28 +160,11 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
   Future<List<LiveChannelBand>> liveRf(int slot) async {
     try {
       final data = await _rpc({'op': 'live_rf', 'slot': slot});
-      final channels = (data['channels'] as List<dynamic>? ?? const [])
-          .map((e) => LiveChannelBand.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList();
-      if (channels.isNotEmpty) return channels;
-    } catch (e) {
-      _logs.debug('telemetry', 'Daemon live_rf fallback to CellInfo: $e');
-    }
-
-    try {
-      final slots = await getSimSlots();
-      final subId = slots
-          .where((s) => s.slot == slot)
-          .map((s) => s.subscriptionId)
-          .firstOrNull;
-      final raw = await _telemetry.invokeListMethod<dynamic>('getCellInfoBands', {
-        'subscriptionId': ?subId,
-      });
-      return (raw ?? const [])
+      return (data['channels'] as List<dynamic>? ?? const [])
           .map((e) => LiveChannelBand.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
     } catch (e) {
-      _logs.debug('telemetry', 'CellInfo fallback failed: $e');
+      _logs.debug('telemetry', 'Daemon live_rf failed: $e');
       return const [];
     }
   }
@@ -197,6 +184,56 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
     } catch (e) {
       _logs.debug('telemetry', 'Failed reading SIM slots: $e');
       return const [];
+    }
+  }
+
+  @override
+  Future<PhonePermissionStatus> phonePermissionStatus() async {
+    try {
+      final res = await _telemetry.invokeMapMethod<String, dynamic>(
+        'getPhonePermissionStatus',
+      );
+      return res == null
+          ? const PhonePermissionStatus()
+          : PhonePermissionStatus.fromJson(res);
+    } catch (e) {
+      _logs.debug('telemetry', 'Failed reading Phone permission status: $e');
+      return const PhonePermissionStatus();
+    }
+  }
+
+  @override
+  Future<PhonePermissionStatus> requestPhonePermission() async {
+    try {
+      final res = await _telemetry.invokeMapMethod<String, dynamic>(
+        'requestPhonePermission',
+      );
+      return res == null
+          ? const PhonePermissionStatus()
+          : PhonePermissionStatus.fromJson(res);
+    } catch (e) {
+      _logs.debug('telemetry', 'Failed requesting Phone permission: $e');
+      return phonePermissionStatus();
+    }
+  }
+
+  @override
+  Future<void> dismissPhonePermissionBanner() async {
+    try {
+      await _telemetry.invokeMethod<void>('dismissPhonePermissionBanner');
+    } catch (e) {
+      _logs.debug('telemetry', 'Failed dismissing Phone permission banner: $e');
+    }
+  }
+
+  @override
+  Future<bool> openAppSettings() async {
+    try {
+      final opened = await _telemetry.invokeMethod<bool>('openAppSettings');
+      return opened ?? false;
+    } catch (e) {
+      _logs.debug('telemetry', 'Failed opening app settings: $e');
+      return false;
     }
   }
 

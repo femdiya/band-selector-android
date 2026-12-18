@@ -2,28 +2,38 @@ package io.github.femdiya.bandselector
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.telephony.CellIdentityNr
-import android.telephony.CellInfo
-import android.telephony.CellInfoLte
-import android.telephony.CellInfoNr
-import android.telephony.CellSignalStrengthNr
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 
 class TelephonyTelemetry(
-    private val context: Context,
+    private val activity: Activity,
     messenger: BinaryMessenger,
+    private val launchPhonePermission: () -> Unit,
 ) : MethodChannel.MethodCallHandler {
 
+    private companion object {
+        const val PREFS_NAME = "band_selector_prefs"
+        const val KEY_PHONE_PROMPTED = "phone_permission_prompted"
+        const val KEY_PHONE_BANNER_DISMISSED = "phone_permission_banner_dismissed"
+    }
+
     private val channel = MethodChannel(messenger, "io.github.femdiya.bandselector/telemetry")
+    private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    @Volatile
+    private var pendingPermissionResult: MethodChannel.Result? = null
 
     init {
         channel.setMethodCallHandler(this)
@@ -33,30 +43,95 @@ class TelephonyTelemetry(
         when (call.method) {
             "getSimSlots" -> result.success(readSimSlots())
             "getTelephonyEnvironment" -> result.success(readTelephonyEnvironment())
-            "getCellInfoBands" -> {
-                val subId = call.argument<Int>("subscriptionId")
-                    ?: SubscriptionManager.getDefaultDataSubscriptionId()
-                result.success(readCellInfoBands(subId))
+            "getPhonePermissionStatus" -> result.success(phonePermissionStatusMap())
+            "requestPhonePermission" -> handleRequestPhonePermission(result)
+            "dismissPhonePermissionBanner" -> {
+                prefs.edit().putBoolean(KEY_PHONE_BANNER_DISMISSED, true).apply()
+                result.success(null)
+            }
+            "openAppSettings" -> {
+                try {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", activity.packageName, null),
+                    )
+                    activity.startActivity(intent)
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.error("SETTINGS_FAILED", e.message ?: "Unable to open app settings", null)
+                }
             }
             else -> result.notImplemented()
         }
     }
 
+    fun onPhonePermissionResult(granted: Boolean) {
+        prefs.edit().putBoolean(KEY_PHONE_PROMPTED, true).apply()
+        val result = pendingPermissionResult
+        pendingPermissionResult = null
+        result?.success(phonePermissionStatusMap())
+    }
+
+    fun dispose() {
+        channel.setMethodCallHandler(null)
+        pendingPermissionResult = null
+    }
+
+    private fun hasPhonePermission(): Boolean = ContextCompat.checkSelfPermission(
+        activity,
+        Manifest.permission.READ_PHONE_STATE,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    private fun phonePermissionStatusMap(): Map<String, Any> {
+        val granted = hasPhonePermission()
+        val prompted = prefs.getBoolean(KEY_PHONE_PROMPTED, false)
+        val permanentlyDenied = !granted &&
+            prompted &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(
+                activity,
+                Manifest.permission.READ_PHONE_STATE,
+            )
+        return mapOf(
+            "granted" to granted,
+            "prompted" to prompted,
+            "permanentlyDenied" to permanentlyDenied,
+            "bannerDismissed" to prefs.getBoolean(KEY_PHONE_BANNER_DISMISSED, false),
+        )
+    }
+
+    private fun handleRequestPhonePermission(result: MethodChannel.Result) {
+        if (hasPhonePermission()) {
+            result.success(phonePermissionStatusMap())
+            return
+        }
+        if (pendingPermissionResult != null) {
+            result.error("PERMISSION_BUSY", "Another permission request is active", null)
+            return
+        }
+        pendingPermissionResult = result
+        try {
+            launchPhonePermission()
+        } catch (e: Exception) {
+            pendingPermissionResult = null
+            result.error("PERMISSION_FAILED", e.message ?: "Unable to request Phone permission", null)
+        }
+    }
+
+    private fun activeModemCount(tm: TelephonyManager): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            tm.activeModemCount
+        } else {
+            @Suppress("DEPRECATION")
+            tm.phoneCount
+        }
+
     private fun readTelephonyEnvironment(): Map<String, Any?> {
         val out = LinkedHashMap<String, Any?>()
-        val hasPhone = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_PHONE_STATE,
-        ) == PackageManager.PERMISSION_GRANTED
-        val hasFine = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
+        val hasPhone = hasPhonePermission()
 
         out["hasReadPhoneState"] = hasPhone
-        out["hasFineLocation"] = hasFine
         out["airplaneModeOn"] = try {
-            Settings.Global.getInt(context.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
+            Settings.Global.getInt(activity.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
         } catch (_: Exception) {
             false
         }
@@ -64,14 +139,9 @@ class TelephonyTelemetry(
         out["defaultVoiceSubId"] = SubscriptionManager.getDefaultVoiceSubscriptionId()
         out["defaultSmsSubId"] = SubscriptionManager.getDefaultSmsSubscriptionId()
 
-        val tm = context.getSystemService(TelephonyManager::class.java) ?: return out
+        val tm = activity.getSystemService(TelephonyManager::class.java) ?: return out
         out["phoneType"] = phoneTypeLabel(tm.phoneType)
-        val activeModems = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            tm.activeModemCount
-        } else {
-            @Suppress("DEPRECATION")
-            tm.phoneCount
-        }
+        val activeModems = activeModemCount(tm)
         val supportedModems = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             tm.supportedModemCount
         } else {
@@ -114,15 +184,11 @@ class TelephonyTelemetry(
     }
 
     private fun readSimSlots(): List<Map<String, Any?>> {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_PHONE_STATE,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            return emptyList()
+        if (!hasPhonePermission()) {
+            return readBasicSimSlots()
         }
         return try {
-            val sm = context.getSystemService(SubscriptionManager::class.java) ?: return emptyList()
+            val sm = activity.getSystemService(SubscriptionManager::class.java) ?: return emptyList()
             val list = sm.activeSubscriptionInfoList ?: return emptyList()
             list.sortedBy { it.simSlotIndex }.map { info ->
                 // Never read or return ICCID / phone number into logs or UI state.
@@ -146,93 +212,32 @@ class TelephonyTelemetry(
                 )
             }
         } catch (_: SecurityException) {
-            emptyList()
+            readBasicSimSlots()
         }
     }
 
-    private fun readCellInfoBands(subscriptionId: Int): List<Map<String, Any?>> {
-        val fineGranted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
-        val phoneGranted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_PHONE_STATE,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!fineGranted || !phoneGranted) {
-            return emptyList()
-        }
-
-        return try {
-            val baseTm = context.getSystemService(TelephonyManager::class.java) ?: return emptyList()
-            val tm = if (subscriptionId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
-                baseTm.createForSubscriptionId(subscriptionId)
-            } else {
-                baseTm
+    private fun readBasicSimSlots(): List<Map<String, Any?>> {
+        val tm = activity.getSystemService(TelephonyManager::class.java) ?: return emptyList()
+        val count = activeModemCount(tm).coerceIn(0, 4)
+        val out = ArrayList<Map<String, Any?>>()
+        for (slot in 0 until count) {
+            val state = tm.getSimState(slot)
+            if (state != TelephonyManager.SIM_STATE_ABSENT &&
+                state != TelephonyManager.SIM_STATE_UNKNOWN
+            ) {
+                out.add(
+                    mapOf(
+                        "slot" to slot,
+                        "subscriptionId" to -1,
+                        "displayName" to "",
+                        "carrierName" to "",
+                        "mcc" to "",
+                        "mnc" to "",
+                    ),
+                )
             }
-            val cells = tm.allCellInfo ?: return emptyList()
-            val out = ArrayList<Map<String, Any?>>()
-            for (cell in cells) {
-                if (!cell.isRegistered) continue
-                when (cell) {
-                    is CellInfoLte -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val id = cell.cellIdentity
-                            val sig = cell.cellSignalStrength
-                            val arfcn = id.earfcn.takeIf { it != CellInfo.UNAVAILABLE && it >= 0 }
-                            val pci = id.pci.takeIf { it in 0..503 }
-                            val bw = id.bandwidth.takeIf { it != CellInfo.UNAVAILABLE && it > 0 }
-                            val rsrp = sig.rsrp.takeIf { it != CellInfo.UNAVAILABLE && it in -160..-20 }
-                            val rsrq = sig.rsrq.takeIf { it != CellInfo.UNAVAILABLE && it in -40..5 }
-                            val sinr = sig.rssnr.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
-                            for (b in id.bands) {
-                                val entry = LinkedHashMap<String, Any?>()
-                                entry["rat"] = "lte"
-                                entry["band_key"] = "b$b"
-                                entry["code"] = "B$b"
-                                entry["role"] = "primary"
-                                if (arfcn != null) entry["arfcn"] = arfcn
-                                if (pci != null) entry["pci"] = pci
-                                if (bw != null) entry["bandwidth_khz"] = bw
-                                if (rsrp != null) entry["rsrp_dbm"] = rsrp
-                                if (rsrq != null) entry["rsrq_db"] = rsrq
-                                if (sinr != null) entry["sinr_db"] = sinr
-                                out.add(entry)
-                            }
-                        }
-                    }
-                    else -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cell is CellInfoNr) {
-                            val id = cell.cellIdentity as? CellIdentityNr
-                            val sig = cell.cellSignalStrength as? CellSignalStrengthNr
-                            if (id != null) {
-                                val arfcn = id.nrarfcn.takeIf { it != CellInfo.UNAVAILABLE && it >= 0 }
-                                val pci = id.pci.takeIf { it in 0..1007 }
-                                val rsrp = sig?.ssRsrp?.takeIf { it != CellInfo.UNAVAILABLE && it in -160..-20 }
-                                val rsrq = sig?.ssRsrq?.takeIf { it != CellInfo.UNAVAILABLE && it in -40..5 }
-                                val sinr = sig?.ssSinr?.takeIf { it != CellInfo.UNAVAILABLE && it in -30..50 }
-                                for (b in id.bands) {
-                                    val entry = LinkedHashMap<String, Any?>()
-                                    entry["rat"] = "nr"
-                                    entry["band_key"] = "n$b"
-                                    entry["code"] = "n$b"
-                                    entry["role"] = "primary"
-                                    if (arfcn != null) entry["arfcn"] = arfcn
-                                    if (pci != null) entry["pci"] = pci
-                                    if (rsrp != null) entry["rsrp_dbm"] = rsrp
-                                    if (rsrq != null) entry["rsrq_db"] = rsrq
-                                    if (sinr != null) entry["sinr_db"] = sinr
-                                    out.add(entry)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            out
-        } catch (_: SecurityException) {
-            emptyList()
         }
+        return out
     }
 
     private fun phoneTypeLabel(type: Int): String = when (type) {

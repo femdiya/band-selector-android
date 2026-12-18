@@ -324,6 +324,69 @@ void main() {
     expect(find.text('MediaTek Dimensity'), findsOneWidget);
     expect(find.text('Daemon Startup Failed'), findsNothing);
   });
+
+  testWidgets('Phone permission banner shows Allow/Open Settings, dismisses, and dual SIM falls back to basic labels', (
+    WidgetTester tester,
+  ) async {
+    final logs = LogStore();
+    final backend = FakeBandBackend(rootGranted: true)
+      ..phoneStatus = const PhonePermissionStatus(
+        granted: false,
+        prompted: true,
+        permanentlyDenied: false,
+        bannerDismissed: false,
+      )
+      ..slots = const [
+        SimSlotInfo(
+          slot: 0,
+          subscriptionId: -1,
+          displayName: '',
+          carrierName: '',
+          mcc: '',
+          mnc: '',
+        ),
+        SimSlotInfo(
+          slot: 1,
+          subscriptionId: -1,
+          displayName: '',
+          carrierName: '',
+          mcc: '',
+          mnc: '',
+        ),
+      ];
+    backend.onRequestPhonePermission = () => const PhonePermissionStatus(
+      granted: false,
+      prompted: true,
+      permanentlyDenied: true,
+      bannerDismissed: false,
+    );
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: _MemoryStockSnapshotStore(),
+    );
+    addTearDown(() {
+      ctrl.dispose();
+      backend.dispose();
+    });
+
+    await ctrl.initialize();
+    await tester.pumpWidget(BandSelectorApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    expect(find.text('SIM 1'), findsOneWidget);
+    expect(find.text('SIM 2'), findsOneWidget);
+    expect(find.text('Allow'), findsOneWidget);
+
+    await tester.tap(find.text('Allow'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open Settings'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Dismiss'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open Settings'), findsNothing);
+    expect(backend.dismissBannerCalls, 1);
+  });
 }
 
 class _MemoryStockSnapshotStore extends StockSnapshotStore {

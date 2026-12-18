@@ -111,14 +111,6 @@ object DeviceEnvironment {
             context,
             Manifest.permission.READ_PHONE_STATE,
         ) == PackageManager.PERMISSION_GRANTED
-        perms["ACCESS_FINE_LOCATION"] = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
-        perms["ACCESS_COARSE_LOCATION"] = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
         out["grantedPermissions"] = perms
     }
 

@@ -62,6 +62,10 @@ class BandsScreen extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           _BackendStatusCard(controller: controller),
+                          if (controller.showPhonePermissionBanner) ...[
+                            const SizedBox(height: 8),
+                            _PhonePermissionBanner(controller: controller),
+                          ],
                           if (controller.lastError != null) ...[
                             const SizedBox(height: 8),
                             _AlertBanner(
@@ -339,13 +343,22 @@ class _DualSimSelector extends StatelessWidget {
 
   final BandController controller;
 
+  String _simLabel(int index, SimSlotInfo slot) {
+    final base = 'SIM ${index + 1}';
+    final name = slot.displayName.trim();
+    if (name.isEmpty || name.toUpperCase() == base) {
+      return base;
+    }
+    return '$base ($name)';
+  }
+
   @override
   Widget build(BuildContext context) {
     final slots = controller.simSlots;
     if (slots.length < 2) return const SizedBox.shrink();
 
-    final sim1Label = 'SIM 1 (${slots[0].displayName})';
-    final sim2Label = 'SIM 2 (${slots[1].displayName})';
+    final sim1Label = _simLabel(0, slots[0]);
+    final sim2Label = _simLabel(1, slots[1]);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -565,6 +578,69 @@ class _StickyApplyBar extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _PhonePermissionBanner extends StatelessWidget {
+  const _PhonePermissionBanner({required this.controller});
+
+  final BandController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final permanentlyDenied = controller.phonePermission.permanentlyDenied;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 6, 6),
+      decoration: BoxDecoration(
+        color: scheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                Icons.phone_outlined,
+                color: scheme.onSecondaryContainer,
+                size: 20,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Text(
+                    'Allow Phone permission to show SIM names, carrier details, and network type in logs.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: scheme.onSecondaryContainer,
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Dismiss',
+                visualDensity: VisualDensity.compact,
+                onPressed: controller.dismissPhonePermissionBanner,
+                icon: Icon(
+                  Icons.close,
+                  size: 18,
+                  color: scheme.onSecondaryContainer,
+                ),
+              ),
+            ],
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: controller.requestPhonePermissionFromBanner,
+              child: Text(permanentlyDenied ? 'Open Settings' : 'Allow'),
+            ),
+          ),
+        ],
       ),
     );
   }

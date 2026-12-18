@@ -24,6 +24,7 @@ class BandController extends ChangeNotifier {
   StreamSubscription<Map<dynamic, dynamic>>? _logSub;
 
   bool _busy = false;
+  bool _phonePermissionBusy = false;
   bool _disposed = false;
   int _opEpoch = 0;
   bool _readOnlyMode = true;
@@ -40,6 +41,7 @@ class BandController extends ChangeNotifier {
   BandsSnapshot? _snapshot;
   StockSnapshot? _stockSnapshot;
   List<SimSlotInfo> _simSlots = const [];
+  PhonePermissionStatus _phonePermission = const PhonePermissionStatus();
   List<LiveChannelBand> _liveChannels = const [];
   Map<String, dynamic> _envInfo = const {};
   Map<String, dynamic> _telephonyEnv = const {};
@@ -132,6 +134,12 @@ class BandController extends ChangeNotifier {
   BandsSnapshot? get snapshot => _snapshot;
   StockSnapshot? get stockSnapshot => _stockSnapshot;
   List<SimSlotInfo> get simSlots => _simSlots;
+  PhonePermissionStatus get phonePermission => _phonePermission;
+  bool get showPhonePermissionBanner =>
+      _rootGranted &&
+      !_phonePermission.granted &&
+      _phonePermission.prompted &&
+      !_phonePermission.bannerDismissed;
   List<LiveChannelBand> get liveChannels => _liveChannels;
   int get selectedSlot => _selectedSlot;
   LogStore get logs => _logs;
@@ -210,6 +218,7 @@ class BandController extends ChangeNotifier {
       _deviceId = null;
       _probe = null;
       _simSlots = const [];
+      _phonePermission = const PhonePermissionStatus();
       _envInfo = const {};
       _telephonyEnv = const {};
       _daemonDiagnostics = const {};
@@ -223,10 +232,6 @@ class BandController extends ChangeNotifier {
       try {
         _envInfo = await _backend.environmentInfo();
         if (!_isCurrentOp(epoch)) return;
-        _telephonyEnv = await _backend.telephonyEnvironment();
-        if (!_isCurrentOp(epoch)) return;
-        _simSlots = await _backend.getSimSlots();
-        if (!_isCurrentOp(epoch)) return;
 
         final status = await _backend.rootStatus();
         if (!_isCurrentOp(epoch)) return;
@@ -239,6 +244,31 @@ class BandController extends ChangeNotifier {
         _deviceId = (rawDeviceId == null || rawDeviceId.isEmpty)
             ? null
             : rawDeviceId;
+
+        _phonePermission = await _backend.phonePermissionStatus();
+        if (!_isCurrentOp(epoch)) return;
+
+        if (_rootGranted &&
+            !_phonePermission.granted &&
+            !_phonePermission.prompted) {
+          _phonePermission = await _backend.requestPhonePermission();
+          if (!_isCurrentOp(epoch)) return;
+          _logs.info(
+            'controller',
+            _phonePermission.granted
+                ? 'Phone permission granted'
+                : 'Phone permission denied',
+          );
+          if (_phonePermission.granted) {
+            _envInfo = await _backend.environmentInfo();
+            if (!_isCurrentOp(epoch)) return;
+          }
+        }
+
+        _telephonyEnv = await _backend.telephonyEnvironment();
+        if (!_isCurrentOp(epoch)) return;
+        _simSlots = await _backend.getSimSlots();
+        if (!_isCurrentOp(epoch)) return;
 
         _emitEnvironmentDiagnostics();
 
@@ -283,6 +313,70 @@ class BandController extends ChangeNotifier {
         _logs.error('controller', 'Init failed: $e');
       }
     });
+  }
+
+  Future<void> _refreshTelemetryData({required bool refreshEnv}) async {
+    if (refreshEnv) {
+      final env = await _backend.environmentInfo();
+      if (_disposed) return;
+      _envInfo = env;
+    }
+    final tel = await _backend.telephonyEnvironment();
+    if (_disposed) return;
+    _telephonyEnv = tel;
+    final slots = await _backend.getSimSlots();
+    if (_disposed) return;
+    _simSlots = slots;
+  }
+
+  Future<void> requestPhonePermissionFromBanner() async {
+    if (_disposed || !_rootGranted || _phonePermissionBusy) return;
+    if (_phonePermission.permanentlyDenied) {
+      await _backend.openAppSettings();
+      return;
+    }
+    _phonePermissionBusy = true;
+    try {
+      final next = await _backend.requestPhonePermission();
+      if (_disposed) return;
+      _phonePermission = next;
+      _logs.info(
+        'controller',
+        next.granted ? 'Phone permission granted' : 'Phone permission denied',
+      );
+      if (next.granted) {
+        await _refreshTelemetryData(refreshEnv: true);
+      }
+      _safeNotify();
+    } finally {
+      _phonePermissionBusy = false;
+    }
+  }
+
+  Future<void> dismissPhonePermissionBanner() async {
+    if (_disposed) return;
+    _phonePermission = _phonePermission.copyWith(bannerDismissed: true);
+    _safeNotify();
+    await _backend.dismissPhonePermissionBanner();
+  }
+
+  Future<void> refreshPhonePermissionOnResume() async {
+    if (_disposed || _busy || !_rootGranted || _phonePermissionBusy) return;
+    final next = await _backend.phonePermissionStatus();
+    if (_disposed) return;
+    final changed =
+        next.granted != _phonePermission.granted ||
+        next.prompted != _phonePermission.prompted ||
+        next.permanentlyDenied != _phonePermission.permanentlyDenied ||
+        next.bannerDismissed != _phonePermission.bannerDismissed;
+    if (!changed) return;
+    final grantChanged = next.granted != _phonePermission.granted;
+    _phonePermission = next;
+    if (grantChanged) {
+      await _refreshTelemetryData(refreshEnv: true);
+      if (_disposed) return;
+    }
+    _safeNotify();
   }
 
   void setReadOnlyMode(bool readOnly) {
@@ -745,15 +839,12 @@ class BandController extends ChangeNotifier {
     final buildMode = kReleaseMode ? 'release' : (kProfileMode ? 'profile' : 'debug');
     final hasPhonePerm =
         perms['READ_PHONE_STATE'] ?? _telephonyEnv['hasReadPhoneState'] ?? false;
-    final hasLocPerm =
-        perms['ACCESS_FINE_LOCATION'] ?? _telephonyEnv['hasFineLocation'] ?? false;
 
     _logs.info('env', 'App & Runtime', {
       'version': '$versionName+$versionCode',
       'mode': buildMode,
       'target_sdk': '${env['targetSdk'] ?? 'unknown'}',
       'read_phone_state': hasPhonePerm.toString(),
-      'fine_location': hasLocPerm.toString(),
     });
 
     _logs.info('env', 'Root & SELinux', {
@@ -955,7 +1046,7 @@ class BandController extends ChangeNotifier {
       'Package: ${env['packageName'] ?? 'io.github.femdiya.bandselector'} (minSdk=${env['minSdk'] ?? '?'}, targetSdk=${env['targetSdk'] ?? '?'})',
       'Installer: ${env['installerPackage'] ?? 'unknown'}',
       'Process: pid=${env['processPid'] ?? '?'} uid=${env['processUid'] ?? '?'} appCtx=${env['appSelinuxContext'] ?? 'unknown'}',
-      'Permissions: READ_PHONE_STATE=${perms['READ_PHONE_STATE'] ?? _telephonyEnv['hasReadPhoneState'] ?? '?'}, ACCESS_FINE_LOCATION=${perms['ACCESS_FINE_LOCATION'] ?? _telephonyEnv['hasFineLocation'] ?? '?'}',
+      'Permissions: READ_PHONE_STATE=${perms['READ_PHONE_STATE'] ?? _telephonyEnv['hasReadPhoneState'] ?? '?'}',
       'bandd Binary: exists=${env['banddExists'] ?? '?'} exec=${env['banddExecutable'] ?? '?'} bytes=${env['banddSizeBytes'] ?? '?'}',
       '',
       '[Device & OS]',

@@ -30,7 +30,7 @@ Enumerates hardware-supported cellular bands across GSM, UMTS/WCDMA, CDMA/EVDO, 
 ## Architecture
 
 - **`rust/` (`libbandd.so`)**: Isolated pure-Rust root daemon communicating over NDJSON `stdin`/`stdout`, containing AT/QMI codecs, safety guardrails, context-aware PII redaction, and CLI test fixtures (`--mock=dimensity9300` / `--mock=snapdragon`, used by `cargo test` only and not exposed in-app).
-- **`android/`**: Thin Kotlin layer using `libsu:core` + `libsu:service` (`OemFallbackRootService`), live channel telemetry (`SubscriptionManager` / `CellInfo`), and zero-permission Storage Access Framework (SAF) + `FileProvider` `.txt` log export.
+- **`android/`**: Thin Kotlin layer using `libsu:core` + `libsu:service` (`OemFallbackRootService`), SIM/network telemetry (`SubscriptionManager` / `TelephonyManager`), and zero-permission Storage Access Framework (SAF) + `FileProvider` `.txt` log export.
 - **`lib/`**: Flutter Material 3 UI (`Bands` + `Log` tabs) with `dynamic_color`, staged edits, Read-Only mode, 1-tap Reset to Stock, always-on background `DEBUG` logging (`INFO` shown by default), and full `DEBUG` `.txt` export.
 
 ## Building on Windows 11
