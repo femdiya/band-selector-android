@@ -54,20 +54,31 @@ impl EpbsehMasks {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+const RILD_ATCI_MAX_CMD_BYTES: usize = 8192;
+#[cfg_attr(not(unix), allow(dead_code))]
+const AT_MAX_REPLY_BYTES: usize = 65_536;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpbseMasks {
     pub gsm: u32,
     pub umts: u32,
-    pub lte_1_32: u32,
-    pub lte_33_64: u32,
+    pub lte_words: Vec<u32>,
 }
 
 impl EpbseMasks {
+    pub fn lte_word_count(&self) -> usize {
+        self.lte_words.len()
+    }
+
     pub fn format_set_command(&self) -> String {
-        format!(
-            "AT+EPBSE={},{},{},{}",
-            self.gsm, self.umts, self.lte_1_32, self.lte_33_64
-        )
+        let mut parts = Vec::with_capacity(2 + self.lte_words.len());
+        parts.push(self.gsm.to_string());
+        parts.push(self.umts.to_string());
+        for word in &self.lte_words {
+            parts.push(word.to_string());
+        }
+        format!("AT+EPBSE={}", parts.join(","))
     }
 }
 
@@ -124,22 +135,34 @@ pub fn parse_epbse_response(lines: &[String]) -> Result<EpbseMasks, BackendError
     for line in filter_urc_lines(lines) {
         if let Some(rest) = line.strip_prefix("+EPBSE:") {
             let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
-            if parts.len() >= 4 {
-                let parse_u32 = |s: &str| -> Result<u32, BackendError> {
-                    s.parse::<u32>().map_err(|_| {
-                        BackendError::new(
-                            ErrorCode::ProtocolError,
-                            format!("Invalid decimal field in +EPBSE: '{s}'"),
-                        )
-                    })
-                };
-                return Ok(EpbseMasks {
-                    gsm: parse_u32(parts[0])?,
-                    umts: parse_u32(parts[1])?,
-                    lte_1_32: parse_u32(parts[2])?,
-                    lte_33_64: parse_u32(parts[3])?,
-                });
+            if !(4..=10).contains(&parts.len()) {
+                return Err(BackendError::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "Unsupported +EPBSE field count: expected 4..=10, got {}.",
+                        parts.len()
+                    ),
+                ));
             }
+            let parse_u32 = |s: &str| -> Result<u32, BackendError> {
+                s.parse::<u32>().map_err(|_| {
+                    BackendError::new(
+                        ErrorCode::ProtocolError,
+                        format!("Invalid decimal field in +EPBSE: '{s}'"),
+                    )
+                })
+            };
+            let gsm = parse_u32(parts[0])?;
+            let umts = parse_u32(parts[1])?;
+            let mut lte_words = Vec::with_capacity(parts.len() - 2);
+            for part in &parts[2..] {
+                lte_words.push(parse_u32(part)?);
+            }
+            return Ok(EpbseMasks {
+                gsm,
+                umts,
+                lte_words,
+            });
         }
     }
     Err(BackendError::new(
@@ -291,11 +314,11 @@ pub fn parse_epbse_set_command(cmd: &str) -> Result<EpbseMasks, BackendError> {
         BackendError::new(ErrorCode::ProtocolError, "Invalid AT+EPBSE command prefix.")
     })?;
     let parts: Vec<&str> = rest.split(',').collect();
-    if parts.len() != 4 {
+    if !(4..=10).contains(&parts.len()) {
         return Err(BackendError::new(
             ErrorCode::ProtocolError,
             format!(
-                "Invalid AT+EPBSE field count: expected 4, got {}.",
+                "Invalid AT+EPBSE field count: expected 4..=10, got {}.",
                 parts.len()
             ),
         ));
@@ -315,11 +338,16 @@ pub fn parse_epbse_set_command(cmd: &str) -> Result<EpbseMasks, BackendError> {
             )
         })
     };
+    let gsm = parse_u32(parts[0], 0)?;
+    let umts = parse_u32(parts[1], 1)?;
+    let mut lte_words = Vec::with_capacity(parts.len() - 2);
+    for (idx, part) in parts[2..].iter().enumerate() {
+        lte_words.push(parse_u32(part, idx + 2)?);
+    }
     Ok(EpbseMasks {
-        gsm: parse_u32(parts[0], 0)?,
-        umts: parse_u32(parts[1], 1)?,
-        lte_1_32: parse_u32(parts[2], 2)?,
-        lte_33_64: parse_u32(parts[3], 3)?,
+        gsm,
+        umts,
+        lte_words,
     })
 }
 
@@ -401,14 +429,23 @@ pub fn decode_epbse_selection(masks: &EpbseMasks) -> BandSelection {
         sel.insert("umts".to_string(), umts);
     }
 
-    let lte = decode_sequential_chunks(&[masks.lte_1_32, masks.lte_33_64], "b");
+    let lte = decode_sequential_chunks(&masks.lte_words, "b");
     if !lte.is_empty() {
         sel.insert("lte".to_string(), lte);
     }
     sel
 }
 
-pub fn encode_epbse_selection(selection: &BandSelection) -> Result<EpbseMasks, BackendError> {
+pub fn encode_epbse_selection(
+    selection: &BandSelection,
+    lte_word_count: usize,
+) -> Result<EpbseMasks, BackendError> {
+    if !(2..=8).contains(&lte_word_count) {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            format!("Unsupported AT+EPBSE LTE word count: {lte_word_count} (expected 2..=8)."),
+        ));
+    }
     let gsm_words = encode_gsm_words(selection.get("gsm").map(Vec::as_slice).unwrap_or(&[]), 1)?;
     let umts_words = encode_sequential_chunks(
         selection.get("umts").map(Vec::as_slice).unwrap_or(&[]),
@@ -418,13 +455,12 @@ pub fn encode_epbse_selection(selection: &BandSelection) -> Result<EpbseMasks, B
     let lte_words = encode_sequential_chunks(
         selection.get("lte").map(Vec::as_slice).unwrap_or(&[]),
         "b",
-        2,
+        lte_word_count,
     )?;
     let masks = EpbseMasks {
         gsm: gsm_words[0],
         umts: umts_words[0],
-        lte_1_32: lte_words[0],
-        lte_33_64: lte_words[1],
+        lte_words,
     };
     let decoded = decode_epbse_selection(&masks);
     verify_roundtrip(selection, &decoded)?;
@@ -735,10 +771,12 @@ impl MediaTekBackend {
         let cur_sel = decode_epbse_selection(&cur_masks);
         let sup_sel = merge_band_selections(&cap_sel, &cur_sel);
         self.use_legacy_epbse = true;
+        let lte_word_count = cap_masks.lte_word_count().max(cur_masks.lte_word_count());
         let mut f = BTreeMap::new();
         f.insert("slot".into(), slot.to_string());
         f.insert("mode".into(), "AT+EPBSE".into());
         f.insert("transport".into(), tname.clone());
+        f.insert("lte_words".into(), lte_word_count.to_string());
         emit_log(
             LogLevel::Debug,
             "bandd.mtk",
@@ -755,7 +793,7 @@ impl MediaTekBackend {
             dry_run_preview_cmd: None,
             families: build_families_from_selections(&sup_sel, &cur_sel),
         };
-        Ok((snapshot, [1, 1, 2, 0], true))
+        Ok((snapshot, [1, 1, lte_word_count, 0], true))
     }
 
     fn apply_at_command(
@@ -854,7 +892,7 @@ impl ModemBackend for MediaTekBackend {
     ) -> Result<BandsSnapshot, BackendError> {
         let (current, chunk_counts, is_legacy) = self.query_state(slot)?;
         let preview_cmd = if is_legacy {
-            encode_epbse_selection(selection)?.format_set_command()
+            encode_epbse_selection(selection, chunk_counts[2])?.format_set_command()
         } else {
             encode_epbseh_selection(selection, chunk_counts)?.format_set_command()
         };
@@ -896,6 +934,16 @@ impl ModemBackend for MediaTekBackend {
         let (current, chunk_counts, is_legacy) = self.query_state(slot)?;
         let (canonical_cmd, decoded) = if is_legacy {
             let parsed = parse_epbse_set_command(raw)?;
+            if parsed.lte_word_count() != chunk_counts[2] {
+                return Err(BackendError::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "Stock restore command LTE word count {} does not match modem width {}.",
+                        parsed.lte_word_count(),
+                        chunk_counts[2]
+                    ),
+                ));
+            }
             let decoded = decode_epbse_selection(&parsed);
             (parsed.format_set_command(), decoded)
         } else {
@@ -990,10 +1038,32 @@ fn selections_match(expected: &BandSelection, snapshot: &BandsSnapshot) -> bool 
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
+fn encode_rild_atci_frame(cmd: &str) -> Result<Vec<u8>, BackendError> {
+    if cmd.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            "AT command contains forbidden CR, LF, or NUL byte.",
+        ));
+    }
+    let payload_len = cmd.len() + 1;
+    if payload_len > RILD_ATCI_MAX_CMD_BYTES {
+        return Err(BackendError::new(
+            ErrorCode::ProtocolError,
+            format!("AT command exceeds {RILD_ATCI_MAX_CMD_BYTES}-byte ATCI limit."),
+        ));
+    }
+    let mut frame = Vec::with_capacity(4 + payload_len);
+    frame.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    frame.extend_from_slice(cmd.as_bytes());
+    frame.push(b'\r');
+    Ok(frame)
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SlotChannelPlan {
     sockets: Vec<&'static str>,
-    ptty: Option<&'static str>,
+    pttys: Vec<&'static str>,
     allow_ttyc_scan: bool,
 }
 
@@ -1011,7 +1081,7 @@ fn plan_mediatek_slot_channels(slot: u8, props: &BTreeMap<String, String>) -> Sl
             }
             SlotChannelPlan {
                 sockets,
-                ptty: Some("/dev/radio/pttycmd1"),
+                pttys: vec!["/dev/radio/atci1", "/dev/radio/pttycmd1"],
                 allow_ttyc_scan: true,
             }
         }
@@ -1022,16 +1092,36 @@ fn plan_mediatek_slot_channels(slot: u8, props: &BTreeMap<String, String>) -> Sl
             }
             SlotChannelPlan {
                 sockets,
-                ptty: Some("/dev/radio/ptty2cmd1"),
+                pttys: vec!["/dev/radio/atci2", "/dev/radio/ptty2cmd1"],
                 allow_ttyc_scan: false,
             }
         }
         _ => SlotChannelPlan {
             sockets: Vec::new(),
-            ptty: None,
+            pttys: Vec::new(),
             allow_ttyc_scan: false,
         },
     }
+}
+
+#[cfg(unix)]
+fn probe_at_transport(transport: &mut UnixAtTransport) -> Result<(), BackendError> {
+    use std::time::Duration;
+
+    transport
+        .send_at_with_timeout("AT", Duration::from_millis(1500))
+        .map(|_| ())
+}
+
+#[cfg(unix)]
+fn is_busy_device_path(path: &str, busy_ttys: &BTreeSet<String>) -> bool {
+    if busy_ttys.contains(path) {
+        return true;
+    }
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .is_some_and(|canon| busy_ttys.contains(&canon))
 }
 
 #[cfg(unix)]
@@ -1039,9 +1129,6 @@ fn open_mediatek_transport(
     slot: u8,
     props: &BTreeMap<String, String>,
 ) -> Result<Box<dyn AtTransport>, BackendError> {
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
-
     if let Some(atci_sim) = props.get("persist.vendor.service.atci.sim") {
         let mut f = BTreeMap::new();
         f.insert("persist.vendor.service.atci.sim".into(), atci_sim.clone());
@@ -1057,10 +1144,11 @@ fn open_mediatek_transport(
     let plan = plan_mediatek_slot_channels(slot, props);
     let mut errors = Vec::new();
     for sock_path in plan.sockets {
-        match UnixStream::connect(sock_path) {
-            Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let mut transport = UnixAtTransport::Socket {
+            path: sock_path.to_string(),
+        };
+        match probe_at_transport(&mut transport) {
+            Ok(()) => {
                 let mut f = BTreeMap::new();
                 f.insert("slot".into(), slot.to_string());
                 f.insert("channel".into(), sock_path.to_string());
@@ -1070,19 +1158,24 @@ fn open_mediatek_transport(
                     "Opened MTK AT socket transport",
                     Some(f),
                 );
-                return Ok(Box::new(UnixAtTransport::Socket {
-                    path: sock_path.to_string(),
-                    stream,
-                }));
+                return Ok(Box::new(transport));
             }
             Err(e) => {
-                errors.push(format!("{sock_path}: {e}"));
+                errors.push(format!("{sock_path}: {}", e.message));
             }
         }
     }
 
-    if let Some(ptty) = plan.ptty {
-        match open_serial_at(ptty) {
+    let busy_ttys = find_mtkfusionrild_tty_fds();
+    for ptty in plan.pttys {
+        if is_busy_device_path(ptty, &busy_ttys) {
+            errors.push(format!("{ptty}: busy (held by mtkfusionrild)"));
+            continue;
+        }
+        match open_serial_at(ptty).and_then(|mut t| {
+            probe_at_transport(&mut t)?;
+            Ok(t)
+        }) {
             Ok(t) => {
                 let mut f = BTreeMap::new();
                 f.insert("slot".into(), slot.to_string());
@@ -1093,14 +1186,13 @@ fn open_mediatek_transport(
                     "Opened MTK AT ptty transport",
                     Some(f),
                 );
-                return Ok(t);
+                return Ok(Box::new(t));
             }
             Err(e) => errors.push(format!("{ptty}: {}", e.message)),
         }
     }
 
     if plan.allow_ttyc_scan {
-        let busy_ttys = find_mtkfusionrild_tty_fds();
         if let Ok(entries) = std::fs::read_dir("/dev") {
             let mut candidates: Vec<String> = entries
                 .flatten()
@@ -1110,10 +1202,13 @@ fn open_mediatek_transport(
                 .collect();
             candidates.sort();
             for cand in candidates {
-                if busy_ttys.contains(&cand) {
+                if is_busy_device_path(&cand, &busy_ttys) {
                     continue;
                 }
-                match open_serial_at(&cand) {
+                match open_serial_at(&cand).and_then(|mut t| {
+                    probe_at_transport(&mut t)?;
+                    Ok(t)
+                }) {
                     Ok(t) => {
                         let mut f = BTreeMap::new();
                         f.insert("slot".into(), slot.to_string());
@@ -1124,7 +1219,7 @@ fn open_mediatek_transport(
                             "Opened MTK ttyC AT transport",
                             Some(f),
                         );
-                        return Ok(t);
+                        return Ok(Box::new(t));
                     }
                     Err(e) => errors.push(format!("{cand}: {}", e.message)),
                 }
@@ -1190,8 +1285,16 @@ fn find_mtkfusionrild_tty_fds() -> BTreeSet<String> {
             for fd in fds.flatten() {
                 if let Ok(target) = std::fs::read_link(fd.path()) {
                     let s = target.to_string_lossy().to_string();
-                    if s.starts_with("/dev/ttyC") {
+                    if s.starts_with("/dev/ttyC")
+                        || s.starts_with("/dev/radio/")
+                        || s.starts_with("/dev/pts/")
+                    {
                         busy.insert(s);
+                        if let Ok(canon) = std::fs::canonicalize(&target) {
+                            if let Ok(canon_str) = canon.into_os_string().into_string() {
+                                busy.insert(canon_str);
+                            }
+                        }
                     }
                 }
             }
@@ -1201,7 +1304,7 @@ fn find_mtkfusionrild_tty_fds() -> BTreeSet<String> {
 }
 
 #[cfg(unix)]
-fn open_serial_at(path: &str) -> Result<Box<dyn AtTransport>, BackendError> {
+fn open_serial_at(path: &str) -> Result<UnixAtTransport, BackendError> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1211,48 +1314,54 @@ fn open_serial_at(path: &str) -> Result<Box<dyn AtTransport>, BackendError> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .map_err(|e| classify_io_error(path, &e))?;
-    Ok(Box::new(UnixAtTransport::File {
+    Ok(UnixAtTransport::File {
         path: path.to_string(),
         file,
-    }))
+    })
 }
 
 #[cfg(unix)]
 enum UnixAtTransport {
-    Socket {
-        path: String,
-        stream: std::os::unix::net::UnixStream,
-    },
-    File {
-        path: String,
-        file: std::fs::File,
-    },
+    Socket { path: String },
+    File { path: String, file: std::fs::File },
 }
 
 #[cfg(unix)]
-impl AtTransport for UnixAtTransport {
-    fn transport_name(&self) -> &str {
+impl UnixAtTransport {
+    fn transport_name_str(&self) -> &str {
         match self {
-            Self::Socket { path, .. } | Self::File { path, .. } => path,
+            Self::Socket { path } | Self::File { path, .. } => path,
         }
     }
 
-    fn send_at(&mut self, cmd: &str) -> Result<Vec<String>, BackendError> {
+    fn send_at_with_timeout(
+        &mut self,
+        cmd: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<String>, BackendError> {
         use std::io::Write;
+        use std::os::unix::net::UnixStream;
         use std::time::{Duration, Instant};
 
-        let payload = format!("{cmd}\r");
-        let path = self.transport_name().to_string();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let path = self.transport_name_str().to_string();
+        let deadline = Instant::now() + timeout;
         let res = match self {
-            Self::Socket { stream, .. } => {
+            Self::Socket { .. } => {
+                let frame = encode_rild_atci_frame(cmd)?;
+                let mut stream =
+                    UnixStream::connect(&path).map_err(|e| classify_io_error(&path, &e))?;
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                let _ = stream.set_write_timeout(Some(rem));
                 stream
-                    .write_all(payload.as_bytes())
+                    .write_all(&frame)
                     .map_err(|e| classify_io_error(&path, &e))?;
                 stream.flush().map_err(|e| classify_io_error(&path, &e))?;
-                read_at_response(stream, cmd, deadline)
+                read_at_response(&mut stream, cmd, deadline)
             }
             Self::File { file, .. } => {
+                let payload = format!("{cmd}\r");
                 write_all_fd_with_deadline(file, &path, cmd, payload.as_bytes(), deadline)?;
                 read_at_fd_with_deadline(file, &path, cmd, deadline)
             }
@@ -1271,6 +1380,17 @@ impl AtTransport for UnixAtTransport {
             }
         }
         res
+    }
+}
+
+#[cfg(unix)]
+impl AtTransport for UnixAtTransport {
+    fn transport_name(&self) -> &str {
+        self.transport_name_str()
+    }
+
+    fn send_at(&mut self, cmd: &str) -> Result<Vec<String>, BackendError> {
+        self.send_at_with_timeout(cmd, std::time::Duration::from_secs(3))
     }
 }
 
@@ -1369,14 +1489,20 @@ fn read_at_fd_with_deadline(
     use std::os::unix::io::AsRawFd;
 
     let fd = file.as_raw_fd();
-    let mut acc = String::new();
+    let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if at_response_complete(&acc) {
+                if raw.len() + n > AT_MAX_REPLY_BYTES {
+                    return Err(BackendError::new(
+                        ErrorCode::TransportError,
+                        format!("AT response exceeded {AT_MAX_REPLY_BYTES}-byte limit on '{cmd}'"),
+                    ));
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if at_response_complete(&String::from_utf8_lossy(&raw)) {
                     break;
                 }
             }
@@ -1396,7 +1522,7 @@ fn read_at_fd_with_deadline(
             Err(e) => return Err(classify_io_error(path, &e)),
         }
     }
-    finalize_at_lines(&acc, cmd)
+    finalize_at_lines(&String::from_utf8_lossy(&raw), cmd)
 }
 
 #[cfg(unix)]
@@ -1406,23 +1532,32 @@ fn read_at_response(
     deadline: std::time::Instant,
 ) -> Result<Vec<String>, BackendError> {
     use std::io::Read;
+    use std::time::Duration;
 
-    let mut acc = String::new();
+    let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
             break;
         }
-        let _ = stream.set_read_timeout(Some(deadline.duration_since(now)));
+        let rem = deadline.duration_since(now).max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if at_response_complete(&acc) {
+                if raw.len() + n > AT_MAX_REPLY_BYTES {
+                    return Err(BackendError::new(
+                        ErrorCode::TransportError,
+                        format!("AT response exceeded {AT_MAX_REPLY_BYTES}-byte limit on '{cmd}'"),
+                    ));
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if at_response_complete(&String::from_utf8_lossy(&raw)) {
                     break;
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::TimedOut
                     || e.kind() == std::io::ErrorKind::WouldBlock =>
@@ -1437,30 +1572,70 @@ fn read_at_response(
             }
         }
     }
-    finalize_at_lines(&acc, cmd)
+    finalize_at_lines(&String::from_utf8_lossy(&raw), cmd)
 }
 
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
+fn split_at_lines(acc: &str) -> impl Iterator<Item = &str> {
+    acc.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_at_error_line(line: &str) -> bool {
+    line == "ERROR" || line.starts_with("+CME ERROR:") || line.starts_with("+CMS ERROR:")
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 fn at_response_complete(acc: &str) -> bool {
-    acc.lines().any(|l| {
-        let t = l.trim();
-        t == "OK" || t == "ERROR" || t.starts_with("+CME ERROR:") || t.starts_with("+CMS ERROR:")
-    })
+    let Some(last_delim) = acc.rfind(['\r', '\n']) else {
+        return false;
+    };
+    split_at_lines(&acc[..last_delim]).any(|t| t == "OK" || is_at_error_line(t))
 }
 
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
+fn sanitize_at_preview(acc: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in acc.chars() {
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+        count += 1;
+    }
+    out
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 fn finalize_at_lines(acc: &str, cmd: &str) -> Result<Vec<String>, BackendError> {
-    let lines: Vec<String> = acc.lines().map(|l| l.trim().to_string()).collect();
-    if let Some(err_line) = lines
-        .iter()
-        .find(|l| *l == "ERROR" || l.starts_with("+CME ERROR:") || l.starts_with("+CMS ERROR:"))
-    {
+    let lines: Vec<String> = split_at_lines(acc).map(str::to_string).collect();
+    if let Some(err_line) = lines.iter().find(|l| is_at_error_line(l)) {
         return Err(BackendError::new(
             ErrorCode::ModemRejected,
             format!("Modem rejected '{cmd}': {err_line}"),
         ));
     }
     if !lines.iter().any(|l| l == "OK") {
+        if !acc.trim().is_empty() {
+            let mut f = BTreeMap::new();
+            f.insert("cmd".into(), cmd.to_string());
+            f.insert("partial_rx".into(), sanitize_at_preview(acc, 160));
+            emit_log(
+                LogLevel::Debug,
+                "bandd.at",
+                "AT command timed out with partial response",
+                Some(f),
+            );
+        }
         return Err(BackendError::new(
             ErrorCode::TransportError,
             format!("Timed out waiting for OK on '{cmd}'"),
@@ -1542,7 +1717,7 @@ mod tests {
             sel.get("lte").unwrap(),
             &vec!["b1", "b3", "b7", "b8", "b34"]
         );
-        let reencoded = encode_epbse_selection(&sel).expect("roundtrip");
+        let reencoded = encode_epbse_selection(&sel, masks.lte_word_count()).expect("roundtrip");
         assert_eq!(reencoded, masks);
     }
 
@@ -1581,12 +1756,12 @@ mod tests {
         let empty = BTreeMap::new();
         let p0 = plan_mediatek_slot_channels(0, &empty);
         assert_eq!(p0.sockets, vec!["/dev/socket/rild-atci"]);
-        assert_eq!(p0.ptty, Some("/dev/radio/pttycmd1"));
+        assert_eq!(p0.pttys, vec!["/dev/radio/atci1", "/dev/radio/pttycmd1"]);
         assert!(p0.allow_ttyc_scan);
 
         let p1 = plan_mediatek_slot_channels(1, &empty);
         assert_eq!(p1.sockets, vec!["/dev/socket/rild-atci2"]);
-        assert_eq!(p1.ptty, Some("/dev/radio/ptty2cmd1"));
+        assert_eq!(p1.pttys, vec!["/dev/radio/atci2", "/dev/radio/ptty2cmd1"]);
         assert!(!p1.allow_ttyc_scan);
 
         let mut sim0_prop = BTreeMap::new();
@@ -1603,7 +1778,7 @@ mod tests {
 
         let p2 = plan_mediatek_slot_channels(2, &empty);
         assert!(p2.sockets.is_empty());
-        assert_eq!(p2.ptty, None);
+        assert!(p2.pttys.is_empty());
         assert!(!p2.allow_ttyc_scan);
     }
 
@@ -1687,15 +1862,17 @@ mod tests {
         let legacy = EpbseMasks {
             gsm: (1u32 << 1) | (1u32 << 16),
             umts: 1,
-            lte_1_32: 4,
-            lte_33_64: 0,
+            lte_words: vec![4, 0],
         };
         let legacy_sel = decode_epbse_selection(&legacy);
         assert_eq!(
             legacy_sel.get("gsm").unwrap(),
             &vec!["egsm_900", "gsm_bit_16"]
         );
-        assert_eq!(encode_epbse_selection(&legacy_sel).unwrap(), legacy);
+        assert_eq!(
+            encode_epbse_selection(&legacy_sel, legacy.lte_word_count()).unwrap(),
+            legacy
+        );
 
         let mut bad_alias = BandSelection::new();
         bad_alias.insert("gsm".into(), vec!["gsm_bit_3".into()]);
@@ -1818,5 +1995,94 @@ mod tests {
                 "expected error for bad_cmd={bad_cmd}"
             );
         }
+    }
+
+    #[test]
+    fn encodes_rild_atci_frames_and_rejects_invalid_commands() {
+        let frame = encode_rild_atci_frame("AT").expect("valid AT");
+        assert_eq!(frame, vec![0, 0, 0, 3, b'A', b'T', b'\r']);
+
+        let epbseh = encode_rild_atci_frame("AT+EPBSEH=?").expect("valid EPBSEH");
+        assert_eq!(&epbseh[..4], &12u32.to_be_bytes());
+        assert_eq!(&epbseh[4..], b"AT+EPBSEH=?\r");
+
+        for bad in ["AT\r", "AT\n", "AT\0", "AT\r\nOK"] {
+            let err = encode_rild_atci_frame(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProtocolError);
+        }
+
+        let too_long = "A".repeat(RILD_ATCI_MAX_CMD_BYTES);
+        let err = encode_rild_atci_frame(&too_long).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolError);
+    }
+
+    #[test]
+    fn parses_bare_cr_and_partial_cme_error_at_responses() {
+        assert!(!at_response_complete("+EPBSE: 154,147,197,2\rOK"));
+        assert!(at_response_complete("+EPBSE: 154,147,197,2\rOK\r"));
+        let lines =
+            finalize_at_lines("+EPBSE: 154,147,197,2\rOK\r", "AT+EPBSE?").expect("bare CR lines");
+        assert_eq!(lines, vec!["+EPBSE: 154,147,197,2", "OK"]);
+
+        assert!(!at_response_complete("+CME ERROR:"));
+        assert!(!at_response_complete("+CME ERROR: 4"));
+        assert!(at_response_complete("+CME ERROR: 4\r\n"));
+        let err = finalize_at_lines("+CME ERROR: 4\r\n", "AT").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ModemRejected);
+        assert!(err.message.contains("+CME ERROR: 4"));
+
+        let timeout_err = finalize_at_lines("+EPBSE: 154,147\r", "AT+EPBSE?").unwrap_err();
+        assert_eq!(timeout_err.code, ErrorCode::TransportError);
+    }
+
+    #[test]
+    fn roundtrips_and_resets_10_field_lr12a_epbse() {
+        let cap_line = "+EPBSE: 154,147,197,2,2,0,0,0,0,0".to_string();
+        let mod_line = "+EPBSE: 154,147,197,0,0,0,0,0,0,0".to_string();
+        let stock_cmd = "AT+EPBSE=154,147,197,2,2,0,0,0,0,0";
+
+        let masks = parse_epbse_response(&[cap_line.clone(), "OK".to_string()]).expect("10 fields");
+        assert_eq!(masks.lte_word_count(), 8);
+        assert_eq!(masks.format_set_command(), stock_cmd);
+
+        let sel = decode_epbse_selection(&masks);
+        assert_eq!(
+            sel.get("lte").unwrap(),
+            &vec!["b1", "b3", "b7", "b8", "b34", "b66"]
+        );
+        assert_eq!(
+            encode_epbse_selection(&sel, masks.lte_word_count()).unwrap(),
+            masks
+        );
+
+        let fake = FakeAt::new(vec![
+            // query_state: EPBSEH=? unsupported -> EPBSE=? & EPBSE?
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec![cap_line.clone(), "OK".to_string()]),
+            Ok(vec![mod_line.clone(), "OK".to_string()]),
+            // live write AT+EPBSE=...
+            Ok(vec!["OK".to_string()]),
+            // verify_after: query_state
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec![cap_line.clone(), "OK".to_string()]),
+            Ok(vec![cap_line.clone(), "OK".to_string()]),
+        ]);
+        let mut backend = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake));
+        let restored = backend
+            .reset_stock(0, &sel, Some(stock_cmd), false, false)
+            .expect("10-field reset_stock succeeds");
+        assert_eq!(restored.raw_restore_cmd.as_deref(), Some(stock_cmd));
+
+        let fake_wrong_width = FakeAt::new(vec![
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec![cap_line, "OK".to_string()]),
+            Ok(vec![mod_line, "OK".to_string()]),
+        ]);
+        let mut backend_err =
+            MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake_wrong_width));
+        let err = backend_err
+            .reset_stock(0, &sel, Some("AT+EPBSE=154,147,197,2"), false, false)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProtocolError);
     }
 }
