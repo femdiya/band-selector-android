@@ -4,6 +4,13 @@ Open-source rooted (`su`) Android cellular frequency band selector built with **
 
 Enumerates hardware-supported cellular bands across GSM, UMTS/WCDMA, CDMA/EVDO, TD-SCDMA, LTE, and 5G NR (SA/NSA where reported) and allows per-band toggling plus per-family **Select All** / **Deselect All**.
 
+> [!CAUTION]
+> **Experimental Software & Disclaimer of Responsibility**
+>
+> This application is **experimental software** under active development and has not been exhaustively tested across all devices, modems, carriers, or OEM firmware versions. It is provided **"AS IS"**, without warranty of any kind, express or implied.
+>
+> **Use entirely at your own risk.** The authors and contributors assume **no responsibility or liability whatsoever** for **ANY** action taken using this app or any resulting consequences — including, without limitation, loss of cellular or emergency calling connectivity, modem or NVRAM corruption, soft/hard bricked devices, failed OTA updates, data loss, voided warranties, or carrier/regulatory violations.
+
 > **Root & Modem Risk Warning**
 >
 > - **NVRAM Persistence (MediaTek / Pixel):** On MediaTek (`AT+EPBSEH` / `AT+EPBSE`) and Google Tensor (`AT+GOOGSETNV`) devices, band changes can persist in modem NVRAM across reboots, SIM swaps, and Factory Resets. Always tap **Reset to Stock** before taking an OTA update or relinquishing temporary root.
@@ -22,17 +29,9 @@ Enumerates hardware-supported cellular bands across GSM, UMTS/WCDMA, CDMA/EVDO, 
 
 ## Architecture
 
-- **`rust/` (`libbandd.so`)**: Isolated pure-Rust root daemon communicating over NDJSON `stdin`/`stdout`, containing AT/QMI codecs, safety guardrails, context-aware PII redaction, and `--mock=dimensity9300` / `--mock=snapdragon` fixtures.
+- **`rust/` (`libbandd.so`)**: Isolated pure-Rust root daemon communicating over NDJSON `stdin`/`stdout`, containing AT/QMI codecs, safety guardrails, context-aware PII redaction, and CLI test fixtures (`--mock=dimensity9300` / `--mock=snapdragon`, used by `cargo test` only and not exposed in-app).
 - **`android/`**: Thin Kotlin layer using `libsu:core` + `libsu:service` (`OemFallbackRootService`), live channel telemetry (`SubscriptionManager` / `CellInfo`), and zero-permission Storage Access Framework (SAF) + `FileProvider` `.txt` log export.
 - **`lib/`**: Flutter Material 3 UI (`Bands` + `Log` tabs) with `dynamic_color`, staged edits, Read-Only mode, 1-tap Reset to Stock, always-on background `DEBUG` logging (`INFO` shown by default), and full `DEBUG` `.txt` export.
-
-## Xiaomi 14T Pro (Dimensity 9300+ / HyperOS) Read-Only Probe
-
-Before modifying bands on physical hardware, run this read-only ADB root probe to inspect SELinux context and AT transport availability:
-
-```powershell
-adb shell "su -c 'id -Z; getprop ro.hardware; getprop ro.soc.model; getprop gsm.version.baseband; getprop | grep -iE \"atci|msim|mtk.*ril\"; ls -laZ /dev/socket/*atci* /dev/socket/*ril* /dev/radio/ /dev/ttyC* 2>&1; pidof atcid mtkfusionrild; service list | grep -i mtk'"
-```
 
 ## Building on Windows 11
 
