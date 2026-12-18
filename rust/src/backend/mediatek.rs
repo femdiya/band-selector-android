@@ -1598,8 +1598,7 @@ fn at_response_complete(acc: &str) -> bool {
 #[cfg_attr(not(unix), allow(dead_code))]
 fn sanitize_at_preview(acc: &str, max_chars: usize) -> String {
     let mut out = String::new();
-    let mut count = 0usize;
-    for ch in acc.chars() {
+    for (count, ch) in acc.chars().enumerate() {
         if count >= max_chars {
             out.push_str("...");
             break;
@@ -1610,7 +1609,6 @@ fn sanitize_at_preview(acc: &str, max_chars: usize) -> String {
             c if c.is_control() => out.push(' '),
             c => out.push(c),
         }
-        count += 1;
     }
     out
 }
