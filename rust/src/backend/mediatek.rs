@@ -1120,8 +1120,7 @@ impl ModemBackend for MediaTekBackend {
 
         let rat_plan = if needs_rat_control {
             if let Some(cur_mask) = state.current_rat_mask {
-                let next_mask =
-                    compute_next_allowed_mask(cur_mask, &supported_rats, &wanted_rats);
+                let next_mask = compute_next_allowed_mask(cur_mask, &supported_rats, &wanted_rats);
                 Ok(Some((cur_mask, next_mask, next_mask != cur_mask)))
             } else {
                 Err(rat_unavailable_error(state.rat_query_err.as_deref()))
@@ -1178,7 +1177,9 @@ impl ModemBackend for MediaTekBackend {
                 Ok(after) => return Ok(after),
                 Err(err) => {
                     if let Some(prev_mask) = rat_rollback {
-                        let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+                        let _ = self
+                            .rat_controller
+                            .set_allowed_network_types(slot, prev_mask);
                     }
                     return Err(err);
                 }
@@ -1188,7 +1189,9 @@ impl ModemBackend for MediaTekBackend {
         let after_state = self.query_raw_state(slot)?;
         if !selections_match(selection, &after_state.snapshot) {
             if let Some(prev_mask) = rat_rollback {
-                let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+                let _ = self
+                    .rat_controller
+                    .set_allowed_network_types(slot, prev_mask);
             }
             return Err(BackendError::new(
                 ErrorCode::ModemRejected,
@@ -1260,29 +1263,37 @@ impl ModemBackend for MediaTekBackend {
             .iter()
             .map(|f| f.rat.as_str())
             .collect();
-        let rat_plan: Result<Option<(u64, u64, bool, BTreeSet<&str>)>, BackendError> =
-            match (allowed_network_types, state.current_rat_mask) {
-                (Some(stock_mask), Some(cur_mask)) => {
-                    let expected: BTreeSet<&str> = supported_rats
-                        .iter()
-                        .copied()
-                        .filter(|r| family_enabled_in_mask(stock_mask, r))
-                        .collect();
-                    Ok(Some((cur_mask, stock_mask, cur_mask != stock_mask, expected)))
-                }
-                (Some(_), None) => Err(rat_unavailable_error(state.rat_query_err.as_deref())),
-                (None, Some(cur_mask)) => {
-                    let stock_rats: BTreeSet<&str> = supported_rats
-                        .iter()
-                        .copied()
-                        .filter(|r| snapshot.get(*r).is_some_and(|v| !v.is_empty()))
-                        .collect();
-                    let next_mask =
-                        compute_next_allowed_mask(cur_mask, &supported_rats, &stock_rats);
-                    Ok(Some((cur_mask, next_mask, next_mask != cur_mask, stock_rats)))
-                }
-                (None, None) => Ok(None),
-            };
+        let rat_plan = match (allowed_network_types, state.current_rat_mask) {
+            (Some(stock_mask), Some(cur_mask)) => {
+                let expected: BTreeSet<&str> = supported_rats
+                    .iter()
+                    .copied()
+                    .filter(|r| family_enabled_in_mask(stock_mask, r))
+                    .collect();
+                Ok(Some((
+                    cur_mask,
+                    stock_mask,
+                    cur_mask != stock_mask,
+                    expected,
+                )))
+            }
+            (Some(_), None) => Err(rat_unavailable_error(state.rat_query_err.as_deref())),
+            (None, Some(cur_mask)) => {
+                let stock_rats: BTreeSet<&str> = supported_rats
+                    .iter()
+                    .copied()
+                    .filter(|r| snapshot.get(*r).is_some_and(|v| !v.is_empty()))
+                    .collect();
+                let next_mask = compute_next_allowed_mask(cur_mask, &supported_rats, &stock_rats);
+                Ok(Some((
+                    cur_mask,
+                    next_mask,
+                    next_mask != cur_mask,
+                    stock_rats,
+                )))
+            }
+            (None, None) => Ok(None),
+        };
         let at_write_needed = canonical_cmd != state.raw_cur_cmd;
 
         if dry_run {
@@ -1347,7 +1358,13 @@ impl ModemBackend for MediaTekBackend {
         let rat_change = rat_plan?;
         let mut rat_rollback: Option<u64> = None;
         if let Some((cur_mask, target_mask, true, expected_rats)) = rat_change {
-            self.apply_rat_mask_verified(slot, cur_mask, target_mask, &supported_rats, &expected_rats)?;
+            self.apply_rat_mask_verified(
+                slot,
+                cur_mask,
+                target_mask,
+                &supported_rats,
+                &expected_rats,
+            )?;
             rat_rollback = Some(cur_mask);
         }
 
@@ -1359,7 +1376,9 @@ impl ModemBackend for MediaTekBackend {
                 Ok(after) => return Ok(after),
                 Err(err) => {
                     if let Some(prev_mask) = rat_rollback {
-                        let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+                        let _ = self
+                            .rat_controller
+                            .set_allowed_network_types(slot, prev_mask);
                     }
                     return Err(err);
                 }
@@ -1371,7 +1390,9 @@ impl ModemBackend for MediaTekBackend {
             || after_state.snapshot.raw_restore_cmd.as_deref() != Some(canonical_cmd.as_str())
         {
             if let Some(prev_mask) = rat_rollback {
-                let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+                let _ = self
+                    .rat_controller
+                    .set_allowed_network_types(slot, prev_mask);
             }
             return Err(BackendError::new(
                 ErrorCode::ModemRejected,
@@ -2491,7 +2512,11 @@ mod tests {
             Ok(self.current)
         }
 
-        fn set_allowed_network_types(&mut self, _slot: u8, bitmask: u64) -> Result<(), BackendError> {
+        fn set_allowed_network_types(
+            &mut self,
+            _slot: u8,
+            bitmask: u64,
+        ) -> Result<(), BackendError> {
             self.set_history.lock().unwrap().push(bitmask);
             self.current = self.clamp_to.unwrap_or(bitmask);
             Ok(())
@@ -2503,8 +2528,11 @@ mod tests {
         use crate::backend::android_rat::{
             FAMILY_MASK_GSM, FAMILY_MASK_IWLAN, FAMILY_MASK_LTE, FAMILY_MASK_NR, FAMILY_MASK_UMTS,
         };
-        let all_5g =
-            FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_NR | FAMILY_MASK_IWLAN;
+        let all_5g = FAMILY_MASK_GSM
+            | FAMILY_MASK_UMTS
+            | FAMILY_MASK_LTE
+            | FAMILY_MASK_NR
+            | FAMILY_MASK_IWLAN;
         let epbseh = "+EPBSEH: \"0000009A\",\"00000093\",\"00000005\",\"00000001\"".to_string();
         let fake_at = FakeAt::new(vec![
             // initial set_bands query
@@ -2670,7 +2698,8 @@ mod tests {
         use crate::backend::android_rat::{
             FAMILY_MASK_GSM, FAMILY_MASK_IWLAN, FAMILY_MASK_LTE, FAMILY_MASK_UMTS,
         };
-        let epbseh_stock = "+EPBSEH: \"0000009A\",\"00000093\",\"00000005\",\"00000000\"".to_string();
+        let epbseh_stock =
+            "+EPBSEH: \"0000009A\",\"00000093\",\"00000005\",\"00000000\"".to_string();
         let stock_cmd = "AT+EPBSEH=\"0000009A\",\"00000093\",\"00000005\",\"00000000\"";
 
         // 1. Stock snapshot captured with GSM already disabled (explicit allowed_network_types).
@@ -2737,7 +2766,8 @@ mod tests {
         let restored2 = b2
             .reset_stock(0, &full_stock, Some(stock_cmd), None, false, false)
             .expect("legacy reset re-enables gsm and umts");
-        let expected_full = FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_IWLAN;
+        let expected_full =
+            FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_IWLAN;
         assert_eq!(*hist2.lock().unwrap(), vec![expected_full]);
         assert_eq!(restored2.allowed_network_types, Some(expected_full));
     }

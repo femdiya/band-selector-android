@@ -341,10 +341,9 @@ mod tests {
             FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_NR
         );
 
-        let labeled = parse_allowed_network_types_output(
-            "Allowed network types: GPRS|EDGE|LTE|LTE-CA|IWLAN",
-        )
-        .expect("labeled with LTE-CA");
+        let labeled =
+            parse_allowed_network_types_output("Allowed network types: GPRS|EDGE|LTE|LTE-CA|IWLAN")
+                .expect("labeled with LTE-CA");
         assert_eq!(
             labeled,
             BITMASK_GPRS | BITMASK_EDGE | FAMILY_MASK_LTE | FAMILY_MASK_IWLAN
@@ -377,7 +376,10 @@ mod tests {
 
         // No-op when enabled families match current state.
         let same_wanted: BTreeSet<&str> = ["gsm", "umts", "lte"].into_iter().collect();
-        assert_eq!(compute_next_allowed_mask(cur, &supported, &same_wanted), cur);
+        assert_eq!(
+            compute_next_allowed_mask(cur, &supported, &same_wanted),
+            cur
+        );
 
         // Re-enabling gsm sets canonical GSM bits and keeps IWLAN.
         let reenable: BTreeSet<&str> = ["gsm", "lte"].into_iter().collect();
