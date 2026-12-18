@@ -72,12 +72,14 @@ fn dispatch(backend: &mut dyn ModemBackend, req: Request) -> Response {
             slot,
             snapshot,
             raw_restore_cmd,
+            allowed_network_types,
             persistent,
             dry_run,
         } => match backend.reset_stock(
             slot,
             &snapshot,
             raw_restore_cmd.as_deref(),
+            allowed_network_types,
             persistent,
             dry_run,
         ) {

@@ -25,6 +25,7 @@ abstract class BandBackendClient {
     required int slot,
     required Map<String, List<String>> snapshot,
     String? rawRestoreCmd,
+    int? allowedNetworkTypes,
     required bool persistent,
     required bool dryRun,
   });
@@ -135,6 +136,7 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
     required int slot,
     required Map<String, List<String>> snapshot,
     String? rawRestoreCmd,
+    int? allowedNetworkTypes,
     required bool persistent,
     required bool dryRun,
   }) async {
@@ -143,6 +145,7 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
       'slot': slot,
       'snapshot': snapshot,
       'raw_restore_cmd': ?rawRestoreCmd,
+      'allowed_network_types': ?allowedNetworkTypes,
       'persistent': persistent,
       'dry_run': dryRun,
     });

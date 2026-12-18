@@ -1,3 +1,4 @@
+pub mod android_rat;
 pub mod fallback;
 pub mod mediatek;
 pub mod mock;
@@ -80,10 +81,11 @@ pub trait ModemBackend: Send {
         slot: u8,
         snapshot: &BandSelection,
         raw_restore_cmd: Option<&str>,
+        allowed_network_types: Option<u64>,
         persistent: bool,
         dry_run: bool,
     ) -> Result<BandsSnapshot, BackendError> {
-        let _ = raw_restore_cmd;
+        let _ = (raw_restore_cmd, allowed_network_types);
         self.set_bands(slot, snapshot, persistent, dry_run, true, true)
     }
 

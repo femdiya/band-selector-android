@@ -109,6 +109,7 @@ class BandsSnapshot {
     required this.nrSplitSupported,
     required this.families,
     this.rawRestoreCmd,
+    this.allowedNetworkTypes,
     this.dryRunPreviewCmd,
   });
 
@@ -118,6 +119,7 @@ class BandsSnapshot {
   final int slot;
   final bool nrSplitSupported;
   final String? rawRestoreCmd;
+  final int? allowedNetworkTypes;
   final String? dryRunPreviewCmd;
   final List<RatFamilyState> families;
 
@@ -134,6 +136,7 @@ class BandsSnapshot {
       slot: (json['slot'] as num?)?.toInt() ?? 0,
       nrSplitSupported: json['nr_split_supported'] as bool? ?? false,
       rawRestoreCmd: json['raw_restore_cmd'] as String?,
+      allowedNetworkTypes: (json['allowed_network_types'] as num?)?.toInt(),
       dryRunPreviewCmd: json['dry_run_preview_cmd'] as String?,
       families: rawFamilies,
     );
@@ -290,6 +293,7 @@ class StockSnapshot {
     required this.selection,
     this.deviceId,
     this.rawRestoreCmd,
+    this.allowedNetworkTypes,
   });
 
   final int slot;
@@ -298,6 +302,7 @@ class StockSnapshot {
   final Map<String, List<String>> selection;
   final String? deviceId;
   final String? rawRestoreCmd;
+  final int? allowedNetworkTypes;
 
   Map<String, dynamic> toJson() => {
     'slot': slot,
@@ -306,6 +311,7 @@ class StockSnapshot {
     'selection': selection,
     'device_id': deviceId,
     'raw_restore_cmd': rawRestoreCmd,
+    'allowed_network_types': ?allowedNetworkTypes,
   };
 
   factory StockSnapshot.fromJson(Map<String, dynamic> json) {
@@ -326,6 +332,7 @@ class StockSnapshot {
       selection: parsedSel,
       deviceId: (rawDeviceId == null || rawDeviceId.isEmpty) ? null : rawDeviceId,
       rawRestoreCmd: json['raw_restore_cmd'] as String?,
+      allowedNetworkTypes: (json['allowed_network_types'] as num?)?.toInt(),
     );
   }
 }

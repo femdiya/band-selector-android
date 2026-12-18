@@ -90,6 +90,7 @@ impl MockBackend {
             slot,
             nr_split_supported: self.profile == MockProfile::Snapdragon,
             raw_restore_cmd: raw_restore,
+            allowed_network_types: None,
             dry_run_preview_cmd: None,
             families,
         }

@@ -615,6 +615,7 @@ class BandController extends ChangeNotifier {
         entry.key: List<String>.unmodifiable(entry.value),
     };
     final rawRestoreCmd = stock.rawRestoreCmd;
+    final allowedNetworkTypes = stock.allowedNetworkTypes;
 
     final result = await _runExclusive<bool>((epoch) async {
       _lastNotice = null;
@@ -625,6 +626,7 @@ class BandController extends ChangeNotifier {
           slot: targetSlot,
           snapshot: targetSelection,
           rawRestoreCmd: rawRestoreCmd,
+          allowedNetworkTypes: allowedNetworkTypes,
           persistent: false,
           dryRun: false,
         );
@@ -1016,6 +1018,8 @@ class BandController extends ChangeNotifier {
       'StockSnapshotVerified: $hasValidStockSnapshot',
       if (_stockSnapshot?.rawRestoreCmd != null)
         'StockRestoreCmd: ${_stockSnapshot!.rawRestoreCmd}',
+      if (_snapshot?.allowedNetworkTypes != null || _stockSnapshot?.allowedNetworkTypes != null)
+        'AllowedNetworkTypes: active=${_snapshot?.allowedNetworkTypes ?? '?'} stock=${_stockSnapshot?.allowedNetworkTypes ?? '?'}',
       if (_liveChannels.isNotEmpty)
         'LiveRF: ${_liveChannels.map((c) => '${c.code}(${c.role},arfcn=${c.arfcn ?? '?'},pci=${c.pci ?? '?'},bw=${c.bandwidthKhz ?? '?'},rsrp=${c.rsrpDbm ?? '?'},rsrq=${c.rsrqDb ?? '?'},sinr=${c.sinrDb ?? '?'})').join('; ')}',
     ];
@@ -1063,6 +1067,7 @@ class BandController extends ChangeNotifier {
       selection: snap.toSelectionMap(),
       deviceId: deviceId,
       rawRestoreCmd: snap.rawRestoreCmd,
+      allowedNetworkTypes: snap.allowedNetworkTypes,
     );
     final verified = await _snapshots.saveAtomicAndVerify(created);
     if (!_isValidStockSnapshot(verified, snap)) {

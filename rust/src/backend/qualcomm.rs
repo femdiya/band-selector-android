@@ -717,6 +717,7 @@ impl QualcommBackend {
             slot,
             nr_split_supported: true,
             raw_restore_cmd: None,
+            allowed_network_types: None,
             dry_run_preview_cmd: None,
             families,
         }

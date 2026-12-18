@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::backend::android_rat::{
+    compute_next_allowed_mask, family_enabled_in_mask, format_binary_bitmask, rat_families_match,
+    CmdPhoneRatController, RatController,
+};
 use crate::backend::{
     build_diagnostics_report, collect_live_rf_from_dumpsys, BackendError, ModemBackend,
 };
@@ -602,6 +606,7 @@ pub fn parse_oem_epbseh_pair(
         slot,
         nr_split_supported: false,
         raw_restore_cmd: Some(cur.format_set_command()),
+        allowed_network_types: None,
         dry_run_preview_cmd: None,
         families: build_families_from_selections(&supported_sel, &enabled_sel),
     })
@@ -653,10 +658,66 @@ impl<'a, T: AtTransport + ?Sized> Drop for RadioRestoreGuard<'a, T> {
 #[cfg(test)]
 type TransportOpener = Box<dyn FnMut(u8) -> Result<Box<dyn AtTransport>, BackendError> + Send>;
 
+struct QueriedMtkState {
+    snapshot: BandsSnapshot,
+    raw_cur_sel: BandSelection,
+    raw_cur_cmd: String,
+    sup_sel: BandSelection,
+    chunk_counts: [usize; 4],
+    is_legacy: bool,
+    current_rat_mask: Option<u64>,
+    rat_query_err: Option<String>,
+}
+
+fn filter_selection_by_rat_mask(sel: &BandSelection, mask: u64) -> BandSelection {
+    sel.iter()
+        .filter(|(rat, keys)| !keys.is_empty() && family_enabled_in_mask(mask, rat))
+        .map(|(rat, keys)| (rat.clone(), keys.clone()))
+        .collect()
+}
+
+fn rat_unavailable_error(rat_query_err: Option<&str>) -> BackendError {
+    let cause = rat_query_err.unwrap_or("cmd phone returned no allowed network types bitmask");
+    BackendError::new(
+        ErrorCode::TransportError,
+        format!(
+            "Cannot change enabled network family (RAT) without Android 12+ Telephony RAT control (active SIM required): {cause}"
+        ),
+    )
+    .with_hint(
+        "Disabling or re-enabling a RAT on MediaTek requires Android 12+ and an active SIM so 'cmd phone set-allowed-network-types-for-users' can run.",
+    )
+}
+
+fn join_preview_commands(parts: &[String]) -> String {
+    parts.join(" ; ")
+}
+
+#[cfg(test)]
+struct UnavailableRatController;
+
+#[cfg(test)]
+impl RatController for UnavailableRatController {
+    fn get_allowed_network_types(&mut self, _slot: u8) -> Result<u64, BackendError> {
+        Err(BackendError::new(
+            ErrorCode::TransportError,
+            "cmd phone unavailable in test",
+        ))
+    }
+
+    fn set_allowed_network_types(&mut self, _slot: u8, _bitmask: u64) -> Result<(), BackendError> {
+        Err(BackendError::new(
+            ErrorCode::TransportError,
+            "cmd phone unavailable in test",
+        ))
+    }
+}
+
 pub struct MediaTekBackend {
     props: BTreeMap<String, String>,
     transport: Option<Box<dyn AtTransport>>,
     transport_slot: Option<u8>,
+    rat_controller: Box<dyn RatController>,
     #[cfg(test)]
     transport_opener: Option<TransportOpener>,
     use_legacy_epbse: bool,
@@ -668,6 +729,7 @@ impl MediaTekBackend {
             props,
             transport: None,
             transport_slot: None,
+            rat_controller: Box::new(CmdPhoneRatController::new()),
             #[cfg(test)]
             transport_opener: None,
             use_legacy_epbse: false,
@@ -679,10 +741,20 @@ impl MediaTekBackend {
         props: BTreeMap<String, String>,
         transport: Box<dyn AtTransport>,
     ) -> Self {
+        Self::with_transport_and_rat(props, transport, Box::new(UnavailableRatController))
+    }
+
+    #[cfg(test)]
+    pub fn with_transport_and_rat(
+        props: BTreeMap<String, String>,
+        transport: Box<dyn AtTransport>,
+        rat_controller: Box<dyn RatController>,
+    ) -> Self {
         Self {
             props,
             transport: Some(transport),
             transport_slot: Some(0),
+            rat_controller,
             transport_opener: None,
             use_legacy_epbse: false,
         }
@@ -694,6 +766,7 @@ impl MediaTekBackend {
             props,
             transport: None,
             transport_slot: None,
+            rat_controller: Box::new(UnavailableRatController),
             transport_opener: Some(opener),
             use_legacy_epbse: false,
         }
@@ -718,51 +791,119 @@ impl MediaTekBackend {
         Ok(self.transport.as_deref_mut().expect("transport just set"))
     }
 
-    fn query_state(&mut self, slot: u8) -> Result<(BandsSnapshot, [usize; 4], bool), BackendError> {
-        let transport = self.ensure_transport(slot)?;
-        let tname = transport.transport_name().to_string();
+    fn query_raw_state(&mut self, slot: u8) -> Result<QueriedMtkState, BackendError> {
+        let (backend_name, tname, sup_sel, raw_cur_sel, raw_cur_cmd, chunk_counts, is_legacy) = {
+            let transport = self.ensure_transport(slot)?;
+            let tname = transport.transport_name().to_string();
 
-        if let Ok(cap_lines) = transport.send_at("AT+EPBSEH=?") {
-            if let Ok(cap_masks) = parse_epbseh_response(&cap_lines) {
-                let cur_lines = transport.send_at("AT+EPBSEH?")?;
-                let cur_masks = parse_epbseh_response(&cur_lines)?;
-                let cap_sel = decode_epbseh_selection(&cap_masks)?;
-                let cur_sel = decode_epbseh_selection(&cur_masks)?;
-                let sup_sel = merge_band_selections(&cap_sel, &cur_sel);
-                let cap_chunks = cap_masks.chunk_counts();
-                let cur_chunks = cur_masks.chunk_counts();
-                let chunk_counts = [
-                    cap_chunks[0].max(cur_chunks[0]),
-                    cap_chunks[1].max(cur_chunks[1]),
-                    cap_chunks[2].max(cur_chunks[2]),
-                    cap_chunks[3].max(cur_chunks[3]),
-                ];
-                self.use_legacy_epbse = false;
-                let mut f = BTreeMap::new();
-                f.insert("slot".into(), slot.to_string());
-                f.insert("mode".into(), "AT+EPBSEH".into());
-                f.insert("transport".into(), tname.clone());
-                f.insert("chunks".into(), format!("{chunk_counts:?}"));
-                emit_log(
-                    LogLevel::Debug,
-                    "bandd.mtk",
-                    "Queried MTK band state via hex AT+EPBSEH",
-                    Some(f),
-                );
-                let snapshot = BandsSnapshot {
-                    backend: "mediatek_at".to_string(),
-                    transport: tname,
-                    persistence: PersistenceKind::NvramPersistent,
-                    slot,
-                    nr_split_supported: false,
-                    raw_restore_cmd: Some(cur_masks.format_set_command()),
-                    dry_run_preview_cmd: None,
-                    families: build_families_from_selections(&sup_sel, &cur_sel),
-                };
-                return Ok((snapshot, chunk_counts, false));
+            if let Ok(cap_lines) = transport.send_at("AT+EPBSEH=?") {
+                if let Ok(cap_masks) = parse_epbseh_response(&cap_lines) {
+                    let cur_lines = transport.send_at("AT+EPBSEH?")?;
+                    let cur_masks = parse_epbseh_response(&cur_lines)?;
+                    let cap_sel = decode_epbseh_selection(&cap_masks)?;
+                    let cur_sel = decode_epbseh_selection(&cur_masks)?;
+                    let sup_sel = merge_band_selections(&cap_sel, &cur_sel);
+                    let cap_chunks = cap_masks.chunk_counts();
+                    let cur_chunks = cur_masks.chunk_counts();
+                    let chunk_counts = [
+                        cap_chunks[0].max(cur_chunks[0]),
+                        cap_chunks[1].max(cur_chunks[1]),
+                        cap_chunks[2].max(cur_chunks[2]),
+                        cap_chunks[3].max(cur_chunks[3]),
+                    ];
+                    let raw_cur_cmd = cur_masks.format_set_command();
+                    let mut f = BTreeMap::new();
+                    f.insert("slot".into(), slot.to_string());
+                    f.insert("mode".into(), "AT+EPBSEH".into());
+                    f.insert("transport".into(), tname.clone());
+                    f.insert("chunks".into(), format!("{chunk_counts:?}"));
+                    emit_log(
+                        LogLevel::Debug,
+                        "bandd.mtk",
+                        "Queried MTK band state via hex AT+EPBSEH",
+                        Some(f),
+                    );
+                    (
+                        "mediatek_at",
+                        tname,
+                        sup_sel,
+                        cur_sel,
+                        raw_cur_cmd,
+                        chunk_counts,
+                        false,
+                    )
+                } else {
+                    self.query_legacy_epbse(slot, tname)?
+                }
+            } else {
+                self.query_legacy_epbse(slot, tname)?
             }
-        }
+        };
 
+        self.use_legacy_epbse = is_legacy;
+
+        let (current_rat_mask, rat_query_err, effective_cur_sel) =
+            match self.rat_controller.get_allowed_network_types(slot) {
+                Ok(mask) => {
+                    let filtered = filter_selection_by_rat_mask(&raw_cur_sel, mask);
+                    (Some(mask), None, filtered)
+                }
+                Err(err) => {
+                    let mut f = BTreeMap::new();
+                    f.insert("slot".into(), slot.to_string());
+                    f.insert("err".into(), err.message.clone());
+                    emit_log(
+                        LogLevel::Debug,
+                        "bandd.rat",
+                        "Allowed network types unavailable; exposing raw AT band state",
+                        Some(f),
+                    );
+                    (None, Some(err.message), raw_cur_sel.clone())
+                }
+            };
+
+        let snapshot = BandsSnapshot {
+            backend: backend_name.to_string(),
+            transport: tname,
+            persistence: PersistenceKind::NvramPersistent,
+            slot,
+            nr_split_supported: false,
+            raw_restore_cmd: Some(raw_cur_cmd.clone()),
+            allowed_network_types: current_rat_mask,
+            dry_run_preview_cmd: None,
+            families: build_families_from_selections(&sup_sel, &effective_cur_sel),
+        };
+
+        Ok(QueriedMtkState {
+            snapshot,
+            raw_cur_sel,
+            raw_cur_cmd,
+            sup_sel,
+            chunk_counts,
+            is_legacy,
+            current_rat_mask,
+            rat_query_err,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn query_legacy_epbse(
+        &mut self,
+        slot: u8,
+        tname: String,
+    ) -> Result<
+        (
+            &'static str,
+            String,
+            BandSelection,
+            BandSelection,
+            String,
+            [usize; 4],
+            bool,
+        ),
+        BackendError,
+    > {
+        let transport = self.ensure_transport(slot)?;
         let cap_lines = transport.send_at("AT+EPBSE=?")?;
         let cap_masks = parse_epbse_response(&cap_lines)?;
         let cur_lines = transport.send_at("AT+EPBSE?")?;
@@ -770,8 +911,8 @@ impl MediaTekBackend {
         let cap_sel = decode_epbse_selection(&cap_masks);
         let cur_sel = decode_epbse_selection(&cur_masks);
         let sup_sel = merge_band_selections(&cap_sel, &cur_sel);
-        self.use_legacy_epbse = true;
         let lte_word_count = cap_masks.lte_word_count().max(cur_masks.lte_word_count());
+        let raw_cur_cmd = cur_masks.format_set_command();
         let mut f = BTreeMap::new();
         f.insert("slot".into(), slot.to_string());
         f.insert("mode".into(), "AT+EPBSE".into());
@@ -783,17 +924,61 @@ impl MediaTekBackend {
             "Queried MTK band state via legacy AT+EPBSE",
             Some(f),
         );
-        let snapshot = BandsSnapshot {
-            backend: "mediatek_at_legacy".to_string(),
-            transport: tname,
-            persistence: PersistenceKind::NvramPersistent,
-            slot,
-            nr_split_supported: false,
-            raw_restore_cmd: Some(cur_masks.format_set_command()),
-            dry_run_preview_cmd: None,
-            families: build_families_from_selections(&sup_sel, &cur_sel),
-        };
-        Ok((snapshot, [1, 1, lte_word_count, 0], true))
+        Ok((
+            "mediatek_at_legacy",
+            tname,
+            sup_sel,
+            cur_sel,
+            raw_cur_cmd,
+            [1, 1, lte_word_count, 0],
+            true,
+        ))
+    }
+
+    fn apply_rat_mask_verified(
+        &mut self,
+        slot: u8,
+        cur_mask: u64,
+        target_mask: u64,
+        supported_rats: &[&str],
+        expected_enabled: &BTreeSet<&str>,
+    ) -> Result<(), BackendError> {
+        self.rat_controller
+            .set_allowed_network_types(slot, target_mask)?;
+        match self.rat_controller.get_allowed_network_types(slot) {
+            Ok(readback) if rat_families_match(readback, supported_rats, expected_enabled) => {
+                Ok(())
+            }
+            Ok(readback) => {
+                let _ = self
+                    .rat_controller
+                    .set_allowed_network_types(slot, cur_mask);
+                let mismatched: Vec<&str> = supported_rats
+                    .iter()
+                    .copied()
+                    .filter(|r| family_enabled_in_mask(readback, r) != expected_enabled.contains(r))
+                    .collect();
+                Err(BackendError::new(
+                    ErrorCode::ModemRejected,
+                    format!(
+                        "OS/carrier rejected or clamped requested RAT state for: {}. Rolled back allowed network types.",
+                        mismatched.join(", ")
+                    ),
+                ))
+            }
+            Err(err) => {
+                let _ = self
+                    .rat_controller
+                    .set_allowed_network_types(slot, cur_mask);
+                Err(BackendError::new(
+                    ErrorCode::ModemRejected,
+                    format!(
+                        "Failed verifying allowed network types after update ({}). Rolled back.",
+                        err.message
+                    ),
+                ))
+            }
+        }
     }
 
     fn apply_at_command(
@@ -814,9 +999,9 @@ impl MediaTekBackend {
         let transport = self.ensure_transport(slot)?;
         let live_ok = transport.send_at(cmd).is_ok();
         if live_ok {
-            if let Ok((after, _, _)) = self.query_state(slot) {
-                if verify_after(&after) {
-                    return Ok(after);
+            if let Ok(after_state) = self.query_raw_state(slot) {
+                if verify_after(&after_state.snapshot) {
+                    return Ok(after_state.snapshot);
                 }
             }
         }
@@ -840,14 +1025,14 @@ impl MediaTekBackend {
             guard.armed = false;
         }
 
-        let (after, _, _) = self.query_state(slot)?;
-        if !verify_after(&after) {
+        let after_state = self.query_raw_state(slot)?;
+        if !verify_after(&after_state.snapshot) {
             return Err(BackendError::new(
                 ErrorCode::ModemRejected,
                 "Modem accepted AT write, but readback mask did not match requested bands.",
             ));
         }
-        Ok(after)
+        Ok(after_state.snapshot)
     }
 }
 
@@ -877,8 +1062,7 @@ impl ModemBackend for MediaTekBackend {
     }
 
     fn get_bands(&mut self, slot: u8) -> Result<BandsSnapshot, BackendError> {
-        let (snapshot, _, _) = self.query_state(slot)?;
-        Ok(snapshot)
+        Ok(self.query_raw_state(slot)?.snapshot)
     }
 
     fn set_bands(
@@ -890,14 +1074,235 @@ impl ModemBackend for MediaTekBackend {
         stock_snapshot_verified: bool,
         is_reset: bool,
     ) -> Result<BandsSnapshot, BackendError> {
-        let (current, chunk_counts, is_legacy) = self.query_state(slot)?;
-        let preview_cmd = if is_legacy {
-            encode_epbse_selection(selection, chunk_counts[2])?.format_set_command()
+        let state = self.query_raw_state(slot)?;
+        let supported_rats: Vec<&str> = state
+            .snapshot
+            .families
+            .iter()
+            .map(|f| f.rat.as_str())
+            .collect();
+        let wanted_rats: BTreeSet<&str> = supported_rats
+            .iter()
+            .copied()
+            .filter(|rat| selection.get(*rat).is_some_and(|v| !v.is_empty()))
+            .collect();
+        let has_disabled_rat = wanted_rats.len() < supported_rats.len();
+        let reenabling_disabled_rat = state.current_rat_mask.is_some_and(|mask| {
+            supported_rats
+                .iter()
+                .any(|rat| !family_enabled_in_mask(mask, rat) && wanted_rats.contains(rat))
+        });
+        let needs_rat_control = has_disabled_rat || reenabling_disabled_rat;
+
+        // Keep non-zero band masks for disabled RATs so baseband AT+EPBSE/EPBSEH never receives 0.
+        let mut effective_at_selection = selection.clone();
+        for &rat in &supported_rats {
+            if !wanted_rats.contains(rat) {
+                if let Some(keep) = state
+                    .raw_cur_sel
+                    .get(rat)
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| state.sup_sel.get(rat).filter(|v| !v.is_empty()))
+                {
+                    effective_at_selection.insert(rat.to_string(), keep.clone());
+                }
+            }
+        }
+
+        let effective_at_cmd = if state.is_legacy {
+            encode_epbse_selection(&effective_at_selection, state.chunk_counts[2])?
+                .format_set_command()
         } else {
-            encode_epbseh_selection(selection, chunk_counts)?.format_set_command()
+            encode_epbseh_selection(&effective_at_selection, state.chunk_counts)?
+                .format_set_command()
+        };
+        let at_write_needed = effective_at_cmd != state.raw_cur_cmd;
+
+        let rat_plan = if needs_rat_control {
+            if let Some(cur_mask) = state.current_rat_mask {
+                let next_mask =
+                    compute_next_allowed_mask(cur_mask, &supported_rats, &wanted_rats);
+                Ok(Some((cur_mask, next_mask, next_mask != cur_mask)))
+            } else {
+                Err(rat_unavailable_error(state.rat_query_err.as_deref()))
+            }
+        } else {
+            Ok(None)
         };
 
         if dry_run {
+            let mut preview_parts = Vec::new();
+            match &rat_plan {
+                Ok(Some((_, next_mask, true))) => {
+                    preview_parts.push(format!(
+                        "cmd phone set-allowed-network-types-for-users -s {slot} {}",
+                        format_binary_bitmask(*next_mask)
+                    ));
+                }
+                Err(err) => {
+                    preview_parts.push(format!("[RAT control unavailable: {}]", err.message));
+                }
+                _ => {}
+            }
+            if at_write_needed || preview_parts.is_empty() {
+                preview_parts.push(effective_at_cmd);
+            }
+            let preview_cmd = join_preview_commands(&preview_parts);
+            return Err(BackendError::new(
+                ErrorCode::ReadOnlyModeBlocked,
+                "Read-Only / Dry-Run mode is enabled; modem writes are blocked.",
+            )
+            .with_hint("Unlock write access in the UI to apply this change.")
+            .with_details(serde_json::json!({ "dry_run_preview_cmd": preview_cmd })));
+        }
+
+        validate_write(
+            selection,
+            &state.snapshot.families,
+            false,
+            stock_snapshot_verified,
+            is_reset,
+        )?;
+
+        let rat_change = rat_plan?;
+        let mut rat_rollback: Option<u64> = None;
+        if let Some((cur_mask, next_mask, true)) = rat_change {
+            self.apply_rat_mask_verified(slot, cur_mask, next_mask, &supported_rats, &wanted_rats)?;
+            rat_rollback = Some(cur_mask);
+        }
+
+        if at_write_needed {
+            match self.apply_at_command(slot, &effective_at_cmd, |after| {
+                selections_match(selection, after)
+            }) {
+                Ok(after) => return Ok(after),
+                Err(err) => {
+                    if let Some(prev_mask) = rat_rollback {
+                        let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let after_state = self.query_raw_state(slot)?;
+        if !selections_match(selection, &after_state.snapshot) {
+            if let Some(prev_mask) = rat_rollback {
+                let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+            }
+            return Err(BackendError::new(
+                ErrorCode::ModemRejected,
+                "Modem readback did not match requested band and RAT selection.",
+            ));
+        }
+        Ok(after_state.snapshot)
+    }
+
+    fn reset_stock(
+        &mut self,
+        slot: u8,
+        snapshot: &BandSelection,
+        raw_restore_cmd: Option<&str>,
+        allowed_network_types: Option<u64>,
+        persistent: bool,
+        dry_run: bool,
+    ) -> Result<BandsSnapshot, BackendError> {
+        let Some(raw) = raw_restore_cmd else {
+            return self.set_bands(slot, snapshot, persistent, dry_run, true, true);
+        };
+
+        let state = self.query_raw_state(slot)?;
+        let (canonical_cmd, decoded) = if state.is_legacy {
+            let parsed = parse_epbse_set_command(raw)?;
+            if parsed.lte_word_count() != state.chunk_counts[2] {
+                return Err(BackendError::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "Stock restore command LTE word count {} does not match modem width {}.",
+                        parsed.lte_word_count(),
+                        state.chunk_counts[2]
+                    ),
+                ));
+            }
+            let decoded = decode_epbse_selection(&parsed);
+            (parsed.format_set_command(), decoded)
+        } else {
+            let parsed = parse_epbseh_set_command(raw)?;
+            if parsed.chunk_counts() != state.chunk_counts {
+                return Err(BackendError::new(
+                    ErrorCode::ProtocolError,
+                    format!(
+                        "Stock restore command mask width {:?} does not match modem width {:?}.",
+                        parsed.chunk_counts(),
+                        state.chunk_counts
+                    ),
+                ));
+            }
+            let decoded = decode_epbseh_selection(&parsed)?;
+            (parsed.format_set_command(), decoded)
+        };
+
+        let verify_decoded = match allowed_network_types {
+            Some(0) => {
+                return Err(BackendError::new(
+                    ErrorCode::ProtocolError,
+                    "Stock allowed_network_types bitmask must not be 0.",
+                ));
+            }
+            Some(stock_mask) => filter_selection_by_rat_mask(&decoded, stock_mask),
+            None => decoded.clone(),
+        };
+        verify_roundtrip(snapshot, &verify_decoded)?;
+
+        let supported_rats: Vec<&str> = state
+            .snapshot
+            .families
+            .iter()
+            .map(|f| f.rat.as_str())
+            .collect();
+        let rat_plan: Result<Option<(u64, u64, bool, BTreeSet<&str>)>, BackendError> =
+            match (allowed_network_types, state.current_rat_mask) {
+                (Some(stock_mask), Some(cur_mask)) => {
+                    let expected: BTreeSet<&str> = supported_rats
+                        .iter()
+                        .copied()
+                        .filter(|r| family_enabled_in_mask(stock_mask, r))
+                        .collect();
+                    Ok(Some((cur_mask, stock_mask, cur_mask != stock_mask, expected)))
+                }
+                (Some(_), None) => Err(rat_unavailable_error(state.rat_query_err.as_deref())),
+                (None, Some(cur_mask)) => {
+                    let stock_rats: BTreeSet<&str> = supported_rats
+                        .iter()
+                        .copied()
+                        .filter(|r| snapshot.get(*r).is_some_and(|v| !v.is_empty()))
+                        .collect();
+                    let next_mask =
+                        compute_next_allowed_mask(cur_mask, &supported_rats, &stock_rats);
+                    Ok(Some((cur_mask, next_mask, next_mask != cur_mask, stock_rats)))
+                }
+                (None, None) => Ok(None),
+            };
+        let at_write_needed = canonical_cmd != state.raw_cur_cmd;
+
+        if dry_run {
+            let mut preview_parts = Vec::new();
+            match &rat_plan {
+                Ok(Some((_, next_mask, true, _))) => {
+                    preview_parts.push(format!(
+                        "cmd phone set-allowed-network-types-for-users -s {slot} {}",
+                        format_binary_bitmask(*next_mask)
+                    ));
+                }
+                Err(err) => {
+                    preview_parts.push(format!("[RAT control unavailable: {}]", err.message));
+                }
+                _ => {}
+            }
+            if at_write_needed || preview_parts.is_empty() {
+                preview_parts.push(canonical_cmd);
+            }
+            let preview_cmd = join_preview_commands(&preview_parts);
             return Err(BackendError::new(
                 ErrorCode::ReadOnlyModeBlocked,
                 "Read-Only / Dry-Run mode is enabled; modem writes are blocked.",
@@ -906,75 +1311,8 @@ impl ModemBackend for MediaTekBackend {
             .with_details(serde_json::json!({ "dry_run_preview_cmd": preview_cmd })));
         }
 
-        validate_write(
-            selection,
-            &current.families,
-            false,
-            stock_snapshot_verified,
-            is_reset,
-        )?;
-
-        self.apply_at_command(slot, &preview_cmd, |after| {
-            selections_match(selection, after)
-        })
-    }
-
-    fn reset_stock(
-        &mut self,
-        slot: u8,
-        snapshot: &BandSelection,
-        raw_restore_cmd: Option<&str>,
-        persistent: bool,
-        dry_run: bool,
-    ) -> Result<BandsSnapshot, BackendError> {
-        let Some(raw) = raw_restore_cmd else {
-            return self.set_bands(slot, snapshot, persistent, dry_run, true, true);
-        };
-
-        let (current, chunk_counts, is_legacy) = self.query_state(slot)?;
-        let (canonical_cmd, decoded) = if is_legacy {
-            let parsed = parse_epbse_set_command(raw)?;
-            if parsed.lte_word_count() != chunk_counts[2] {
-                return Err(BackendError::new(
-                    ErrorCode::ProtocolError,
-                    format!(
-                        "Stock restore command LTE word count {} does not match modem width {}.",
-                        parsed.lte_word_count(),
-                        chunk_counts[2]
-                    ),
-                ));
-            }
-            let decoded = decode_epbse_selection(&parsed);
-            (parsed.format_set_command(), decoded)
-        } else {
-            let parsed = parse_epbseh_set_command(raw)?;
-            if parsed.chunk_counts() != chunk_counts {
-                return Err(BackendError::new(
-                    ErrorCode::ProtocolError,
-                    format!(
-                        "Stock restore command mask width {:?} does not match modem width {:?}.",
-                        parsed.chunk_counts(),
-                        chunk_counts
-                    ),
-                ));
-            }
-            let decoded = decode_epbseh_selection(&parsed)?;
-            (parsed.format_set_command(), decoded)
-        };
-
-        verify_roundtrip(snapshot, &decoded)?;
-
-        if dry_run {
-            return Err(BackendError::new(
-                ErrorCode::ReadOnlyModeBlocked,
-                "Read-Only / Dry-Run mode is enabled; modem writes are blocked.",
-            )
-            .with_hint("Unlock write access in the UI to apply this AT command.")
-            .with_details(serde_json::json!({ "dry_run_preview_cmd": canonical_cmd })));
-        }
-
         // Preserve firmware-omitted extended GSM bits from the verified restore command when resetting.
-        let mut reset_families = current.families.clone();
+        let mut reset_families = state.snapshot.families.clone();
         if let Some(ext_gsm) = decoded.get("gsm") {
             let gsm_ext_keys: Vec<String> = ext_gsm
                 .iter()
@@ -1006,10 +1344,41 @@ impl ModemBackend for MediaTekBackend {
 
         validate_write(snapshot, &reset_families, false, true, true)?;
 
-        self.apply_at_command(slot, &canonical_cmd, |after| {
-            selections_match(snapshot, after)
-                && after.raw_restore_cmd.as_deref() == Some(canonical_cmd.as_str())
-        })
+        let rat_change = rat_plan?;
+        let mut rat_rollback: Option<u64> = None;
+        if let Some((cur_mask, target_mask, true, expected_rats)) = rat_change {
+            self.apply_rat_mask_verified(slot, cur_mask, target_mask, &supported_rats, &expected_rats)?;
+            rat_rollback = Some(cur_mask);
+        }
+
+        if at_write_needed {
+            match self.apply_at_command(slot, &canonical_cmd, |after| {
+                selections_match(snapshot, after)
+                    && after.raw_restore_cmd.as_deref() == Some(canonical_cmd.as_str())
+            }) {
+                Ok(after) => return Ok(after),
+                Err(err) => {
+                    if let Some(prev_mask) = rat_rollback {
+                        let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let after_state = self.query_raw_state(slot)?;
+        if !selections_match(snapshot, &after_state.snapshot)
+            || after_state.snapshot.raw_restore_cmd.as_deref() != Some(canonical_cmd.as_str())
+        {
+            if let Some(prev_mask) = rat_rollback {
+                let _ = self.rat_controller.set_allowed_network_types(slot, prev_mask);
+            }
+            return Err(BackendError::new(
+                ErrorCode::ModemRejected,
+                "Modem readback did not match stock band and RAT state.",
+            ));
+        }
+        Ok(after_state.snapshot)
     }
 
     fn live_rf(&mut self, slot: u8) -> Result<LiveRfResult, BackendError> {
@@ -1742,6 +2111,19 @@ mod tests {
         ]);
         let mut backend = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake));
         let mut sel = BandSelection::new();
+        sel.insert(
+            "gsm".into(),
+            vec![
+                "egsm_900".into(),
+                "dcs_1800".into(),
+                "pcs_1900".into(),
+                "gsm_850".into(),
+            ],
+        );
+        sel.insert(
+            "umts".into(),
+            vec!["b1".into(), "b2".into(), "b5".into(), "b8".into()],
+        );
         sel.insert("lte".into(), vec!["b1".into()]);
         let err = backend
             .set_bands(0, &sel, false, false, true, false)
@@ -1970,7 +2352,7 @@ mod tests {
         stock_sel.insert("lte".into(), vec!["b1".into(), "b3".into()]);
 
         let restored = backend
-            .reset_stock(0, &stock_sel, Some(stock_cmd), false, false)
+            .reset_stock(0, &stock_sel, Some(stock_cmd), None, false, false)
             .expect("reset_stock succeeds with raw_restore_cmd");
         assert_eq!(restored.raw_restore_cmd.as_deref(), Some(stock_cmd));
 
@@ -1988,7 +2370,7 @@ mod tests {
             ]);
             let mut b = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake_err));
             assert!(
-                b.reset_stock(0, &stock_sel, Some(bad_cmd), false, false)
+                b.reset_stock(0, &stock_sel, Some(bad_cmd), None, false, false)
                     .is_err(),
                 "expected error for bad_cmd={bad_cmd}"
             );
@@ -2067,7 +2449,7 @@ mod tests {
         ]);
         let mut backend = MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake));
         let restored = backend
-            .reset_stock(0, &sel, Some(stock_cmd), false, false)
+            .reset_stock(0, &sel, Some(stock_cmd), None, false, false)
             .expect("10-field reset_stock succeeds");
         assert_eq!(restored.raw_restore_cmd.as_deref(), Some(stock_cmd));
 
@@ -2079,8 +2461,284 @@ mod tests {
         let mut backend_err =
             MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake_wrong_width));
         let err = backend_err
-            .reset_stock(0, &sel, Some("AT+EPBSE=154,147,197,2"), false, false)
+            .reset_stock(0, &sel, Some("AT+EPBSE=154,147,197,2"), None, false, false)
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::ProtocolError);
+    }
+
+    struct FakeRat {
+        current: u64,
+        set_history: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+        clamp_to: Option<u64>,
+    }
+
+    impl FakeRat {
+        fn new(initial: u64) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<u64>>>) {
+            let hist = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    current: initial,
+                    set_history: std::sync::Arc::clone(&hist),
+                    clamp_to: None,
+                },
+                hist,
+            )
+        }
+    }
+
+    impl RatController for FakeRat {
+        fn get_allowed_network_types(&mut self, _slot: u8) -> Result<u64, BackendError> {
+            Ok(self.current)
+        }
+
+        fn set_allowed_network_types(&mut self, _slot: u8, bitmask: u64) -> Result<(), BackendError> {
+            self.set_history.lock().unwrap().push(bitmask);
+            self.current = self.clamp_to.unwrap_or(bitmask);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn disables_rat_via_cmd_phone_skipping_at_write_and_preserves_nonzero_mask() {
+        use crate::backend::android_rat::{
+            FAMILY_MASK_GSM, FAMILY_MASK_IWLAN, FAMILY_MASK_LTE, FAMILY_MASK_NR, FAMILY_MASK_UMTS,
+        };
+        let all_5g =
+            FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_NR | FAMILY_MASK_IWLAN;
+        let epbseh = "+EPBSEH: \"0000009A\",\"00000093\",\"00000005\",\"00000001\"".to_string();
+        let fake_at = FakeAt::new(vec![
+            // initial set_bands query
+            Ok(vec![epbseh.clone(), "OK".to_string()]),
+            Ok(vec![epbseh.clone(), "OK".to_string()]),
+            // post-RAT-write verification query (no AT+EPBSEH= written!)
+            Ok(vec![epbseh.clone(), "OK".to_string()]),
+            Ok(vec![epbseh.clone(), "OK".to_string()]),
+        ]);
+        let (fake_rat, rat_hist) = FakeRat::new(all_5g);
+        let mut backend = MediaTekBackend::with_transport_and_rat(
+            BTreeMap::new(),
+            Box::new(fake_at),
+            Box::new(fake_rat),
+        );
+
+        let mut sel = BandSelection::new();
+        sel.insert(
+            "umts".into(),
+            vec!["b1".into(), "b2".into(), "b5".into(), "b8".into()],
+        );
+        sel.insert("lte".into(), vec!["b1".into(), "b3".into()]);
+        sel.insert("nr".into(), vec!["n1".into()]);
+
+        let updated = backend
+            .set_bands(0, &sel, false, false, true, false)
+            .expect("disable gsm via RAT control only");
+        let expected_mask = FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_NR | FAMILY_MASK_IWLAN;
+        assert_eq!(*rat_hist.lock().unwrap(), vec![expected_mask]);
+        assert_eq!(updated.allowed_network_types, Some(expected_mask));
+        let gsm_fam = updated.families.iter().find(|f| f.rat == "gsm").unwrap();
+        assert!(gsm_fam.bands.iter().all(|b| !b.enabled));
+        // Raw modem restore command retains non-zero GSM mask.
+        assert_eq!(
+            updated.raw_restore_cmd.as_deref(),
+            Some("AT+EPBSEH=\"0000009A\",\"00000093\",\"00000005\",\"00000001\"")
+        );
+    }
+
+    #[test]
+    fn rolls_back_rat_on_clamp_and_on_at_write_failure() {
+        use crate::backend::android_rat::{FAMILY_MASK_GSM, FAMILY_MASK_LTE, FAMILY_MASK_UMTS};
+        let initial = FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE;
+        let cap = "+EPBSE: 154,147,5,0".to_string();
+
+        // 1. OS/carrier clamps GSM back ON -> readback mismatch -> roll back to initial, no AT write.
+        let fake_at_clamp = FakeAt::new(vec![
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+        ]);
+        let (mut fake_rat_clamp, hist_clamp) = FakeRat::new(initial);
+        fake_rat_clamp.clamp_to = Some(initial);
+        let mut backend_clamp = MediaTekBackend::with_transport_and_rat(
+            BTreeMap::new(),
+            Box::new(fake_at_clamp),
+            Box::new(fake_rat_clamp),
+        );
+        let mut sel = BandSelection::new();
+        sel.insert(
+            "umts".into(),
+            vec!["b1".into(), "b2".into(), "b5".into(), "b8".into()],
+        );
+        sel.insert("lte".into(), vec!["b1".into()]);
+        let err = backend_clamp
+            .set_bands(0, &sel, false, false, true, false)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ModemRejected);
+        assert!(err.message.contains("gsm"));
+        assert_eq!(
+            *hist_clamp.lock().unwrap(),
+            vec![FAMILY_MASK_UMTS | FAMILY_MASK_LTE, initial]
+        );
+
+        // 2. RAT write succeeds, AT write fails (live + CFUN=4) -> roll back RAT to initial.
+        let fake_at_fail = FakeAt::new(vec![
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")), // live write
+            Ok(vec!["OK".to_string()]),                                // CFUN=4
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")), // CFUN=4 write
+            Ok(vec!["OK".to_string()]),                                // Drop CFUN=1
+        ]);
+        let (fake_rat_fail, hist_fail) = FakeRat::new(initial);
+        let mut backend_fail = MediaTekBackend::with_transport_and_rat(
+            BTreeMap::new(),
+            Box::new(fake_at_fail),
+            Box::new(fake_rat_fail),
+        );
+        let err2 = backend_fail
+            .set_bands(0, &sel, false, false, true, false)
+            .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::ModemRejected);
+        assert_eq!(
+            *hist_fail.lock().unwrap(),
+            vec![FAMILY_MASK_UMTS | FAMILY_MASK_LTE, initial]
+        );
+    }
+
+    #[test]
+    fn dry_run_previews_cmd_phone_and_fails_closed_when_unavailable() {
+        use crate::backend::android_rat::{
+            format_binary_bitmask, FAMILY_MASK_GSM, FAMILY_MASK_LTE, FAMILY_MASK_UMTS,
+        };
+        let initial = FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE;
+        let cap = "+EPBSE: 154,147,5,0".to_string();
+
+        // Dry run with RAT controller available previews cmd phone binary bitmask and AT command.
+        let fake_at = FakeAt::new(vec![
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+        ]);
+        let (fake_rat, hist) = FakeRat::new(initial);
+        let mut backend = MediaTekBackend::with_transport_and_rat(
+            BTreeMap::new(),
+            Box::new(fake_at),
+            Box::new(fake_rat),
+        );
+        let mut sel = BandSelection::new();
+        sel.insert(
+            "umts".into(),
+            vec!["b1".into(), "b2".into(), "b5".into(), "b8".into()],
+        );
+        sel.insert("lte".into(), vec!["b1".into()]);
+        let err = backend
+            .set_bands(0, &sel, false, true, true, false)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ReadOnlyModeBlocked);
+        let preview = err
+            .details
+            .unwrap()
+            .get("dry_run_preview_cmd")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(preview.contains(&format!(
+            "cmd phone set-allowed-network-types-for-users -s 0 {}",
+            format_binary_bitmask(FAMILY_MASK_UMTS | FAMILY_MASK_LTE)
+        )));
+        assert!(preview.contains("AT+EPBSE=154,147,1,0"));
+        assert!(hist.lock().unwrap().is_empty());
+
+        // Live apply without cmd phone fails closed with TransportError.
+        let fake_at_unavail = FakeAt::new(vec![
+            Err(BackendError::new(ErrorCode::ModemRejected, "ERROR")),
+            Ok(vec![cap.clone(), "OK".to_string()]),
+            Ok(vec![cap, "OK".to_string()]),
+        ]);
+        let mut backend_unavail =
+            MediaTekBackend::with_transport(BTreeMap::new(), Box::new(fake_at_unavail));
+        let err2 = backend_unavail
+            .set_bands(0, &sel, false, false, true, false)
+            .unwrap_err();
+        assert_eq!(err2.code, ErrorCode::TransportError);
+        assert!(err2.message.contains("Android 12+"));
+    }
+
+    #[test]
+    fn reset_stock_restores_explicit_and_legacy_rat_masks() {
+        use crate::backend::android_rat::{
+            FAMILY_MASK_GSM, FAMILY_MASK_IWLAN, FAMILY_MASK_LTE, FAMILY_MASK_UMTS,
+        };
+        let epbseh_stock = "+EPBSEH: \"0000009A\",\"00000093\",\"00000005\",\"00000000\"".to_string();
+        let stock_cmd = "AT+EPBSEH=\"0000009A\",\"00000093\",\"00000005\",\"00000000\"";
+
+        // 1. Stock snapshot captured with GSM already disabled (explicit allowed_network_types).
+        let stock_mask = FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_IWLAN;
+        let fake_at1 = FakeAt::new(vec![
+            Ok(vec![epbseh_stock.clone(), "OK".to_string()]),
+            Ok(vec![epbseh_stock.clone(), "OK".to_string()]),
+            Ok(vec![epbseh_stock.clone(), "OK".to_string()]),
+            Ok(vec![epbseh_stock.clone(), "OK".to_string()]),
+        ]);
+        let (fake_rat1, hist1) = FakeRat::new(FAMILY_MASK_LTE | FAMILY_MASK_IWLAN);
+        let mut b1 = MediaTekBackend::with_transport_and_rat(
+            BTreeMap::new(),
+            Box::new(fake_at1),
+            Box::new(fake_rat1),
+        );
+        let mut stock_sel_no_gsm = BandSelection::new();
+        stock_sel_no_gsm.insert(
+            "umts".into(),
+            vec!["b1".into(), "b2".into(), "b5".into(), "b8".into()],
+        );
+        stock_sel_no_gsm.insert("lte".into(), vec!["b1".into(), "b3".into()]);
+        let restored = b1
+            .reset_stock(
+                0,
+                &stock_sel_no_gsm,
+                Some(stock_cmd),
+                Some(stock_mask),
+                false,
+                false,
+            )
+            .expect("reset with explicit disabled-GSM stock mask");
+        assert_eq!(*hist1.lock().unwrap(), vec![stock_mask]);
+        assert_eq!(restored.allowed_network_types, Some(stock_mask));
+
+        // 2. Legacy v0.1.0 snapshot (allowed_network_types = None) re-enables RATs from snapshot selection.
+        let fake_at2 = FakeAt::new(vec![
+            Ok(vec![epbseh_stock.clone(), "OK".to_string()]),
+            Ok(vec![epbseh_stock.clone(), "OK".to_string()]),
+            Ok(vec![epbseh_stock.clone(), "OK".to_string()]),
+            Ok(vec![epbseh_stock, "OK".to_string()]),
+        ]);
+        let (fake_rat2, hist2) = FakeRat::new(FAMILY_MASK_LTE | FAMILY_MASK_IWLAN);
+        let mut b2 = MediaTekBackend::with_transport_and_rat(
+            BTreeMap::new(),
+            Box::new(fake_at2),
+            Box::new(fake_rat2),
+        );
+        let mut full_stock = BandSelection::new();
+        full_stock.insert(
+            "gsm".into(),
+            vec![
+                "egsm_900".into(),
+                "dcs_1800".into(),
+                "pcs_1900".into(),
+                "gsm_850".into(),
+            ],
+        );
+        full_stock.insert(
+            "umts".into(),
+            vec!["b1".into(), "b2".into(), "b5".into(), "b8".into()],
+        );
+        full_stock.insert("lte".into(), vec!["b1".into(), "b3".into()]);
+        let restored2 = b2
+            .reset_stock(0, &full_stock, Some(stock_cmd), None, false, false)
+            .expect("legacy reset re-enables gsm and umts");
+        let expected_full = FAMILY_MASK_GSM | FAMILY_MASK_UMTS | FAMILY_MASK_LTE | FAMILY_MASK_IWLAN;
+        assert_eq!(*hist2.lock().unwrap(), vec![expected_full]);
+        assert_eq!(restored2.allowed_network_types, Some(expected_full));
     }
 }

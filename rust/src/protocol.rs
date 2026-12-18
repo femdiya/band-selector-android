@@ -41,6 +41,8 @@ pub enum Command {
         #[serde(default)]
         raw_restore_cmd: Option<String>,
         #[serde(default)]
+        allowed_network_types: Option<u64>,
+        #[serde(default)]
         persistent: bool,
         #[serde(default)]
         dry_run: bool,
@@ -187,6 +189,8 @@ pub struct BandsSnapshot {
     pub nr_split_supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw_restore_cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_network_types: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run_preview_cmd: Option<String>,
     pub families: Vec<RatFamilyState>,
@@ -374,24 +378,27 @@ mod tests {
                 slot,
                 snapshot,
                 raw_restore_cmd,
+                allowed_network_types,
                 persistent,
                 dry_run,
             } => {
                 assert_eq!(slot, 0);
                 assert_eq!(snapshot.get("lte").unwrap(), &vec!["b3"]);
                 assert!(raw_restore_cmd.is_none());
+                assert!(allowed_network_types.is_none());
                 assert!(!persistent);
                 assert!(!dry_run);
             }
             _ => panic!("wrong command variant"),
         }
 
-        let with_raw = r#"{"id":9,"op":"reset_stock","slot":1,"snapshot":{"lte":["b3"]},"raw_restore_cmd":"AT+EPBSEH=\"0000009A\",\"00000093\",\"00000004\",\"00000000\"","persistent":true,"dry_run":false}"#;
+        let with_raw = r#"{"id":9,"op":"reset_stock","slot":1,"snapshot":{"lte":["b3"]},"raw_restore_cmd":"AT+EPBSEH=\"0000009A\",\"00000093\",\"00000004\",\"00000000\"","allowed_network_types":836487,"persistent":true,"dry_run":false}"#;
         let req2: Request = serde_json::from_str(with_raw).expect("valid reset_stock with raw");
         match req2.cmd {
             Command::ResetStock {
                 slot,
                 raw_restore_cmd,
+                allowed_network_types,
                 persistent,
                 dry_run,
                 ..
@@ -401,6 +408,7 @@ mod tests {
                     raw_restore_cmd.as_deref(),
                     Some(r#"AT+EPBSEH="0000009A","00000093","00000004","00000000""#)
                 );
+                assert_eq!(allowed_network_types, Some(836487));
                 assert!(persistent);
                 assert!(!dry_run);
             }

@@ -133,6 +133,7 @@ class StockSnapshotStore {
         verified.backend != snapshot.backend ||
         verified.deviceId != deviceId ||
         verified.rawRestoreCmd != snapshot.rawRestoreCmd ||
+        verified.allowedNetworkTypes != snapshot.allowedNetworkTypes ||
         verified.selection.isEmpty) {
       throw const DaemonException(
         code: 'stock_snapshot_required',

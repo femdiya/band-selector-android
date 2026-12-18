@@ -24,6 +24,8 @@ class FakeBandBackend implements BandBackendClient {
   int resetCalls = 0;
   int? lastSetSlot;
   String? lastResetRawRestoreCmd;
+  int? lastResetAllowedNetworkTypes;
+  int? allowedNetworkTypes;
   List<SimSlotInfo> slots = const [];
   Future<void> Function()? customStart;
   Future<BandsSnapshot> Function(int slot)? customGetBands;
@@ -177,6 +179,7 @@ class FakeBandBackend implements BandBackendClient {
       rawRestoreCmd: nrSplit
           ? null
           : 'AT+EPBSEH="0000009A","00000081","00000045","00000001"',
+      allowedNetworkTypes: allowedNetworkTypes,
       families: [
         for (final entry in supported.entries)
           RatFamilyState(
@@ -227,11 +230,13 @@ class FakeBandBackend implements BandBackendClient {
     required int slot,
     required Map<String, List<String>> snapshot,
     String? rawRestoreCmd,
+    int? allowedNetworkTypes,
     required bool persistent,
     required bool dryRun,
   }) async {
     resetCalls++;
     lastResetRawRestoreCmd = rawRestoreCmd;
+    lastResetAllowedNetworkTypes = allowedNetworkTypes;
     enabled = Map.from(snapshot);
     return getBands(slot);
   }
@@ -777,6 +782,72 @@ void main() {
     expect(ctrl.probe, isNotNull);
     expect(ctrl.lastError, isNull);
     expect(ctrl.snapshot, isNotNull);
+  });
+
+  test('captures, persists, forwards, and logs allowedNetworkTypes while keeping legacy snapshots valid', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_rat_mask_');
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    addTearDown(() async {
+      await logs.flush();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    await logs.init();
+
+    const stockMask = 0x41000 | 0x04384 | 0x08003;
+    final backend = FakeBandBackend(nrSplit: false)..allowedNetworkTypes = stockMask;
+    addTearDown(backend.dispose);
+    final store = StockSnapshotStore(dirProvider: () async => tmp);
+    final ctrl = BandController(backend: backend, logs: logs, snapshots: store);
+    addTearDown(ctrl.dispose);
+
+    await ctrl.initialize();
+    expect(ctrl.stockSnapshot?.allowedNetworkTypes, stockMask);
+    expect(ctrl.hasValidStockSnapshot, isTrue);
+
+    final header = await ctrl.buildDiagnosticsHeader();
+    expect(header, contains('AllowedNetworkTypes: active=$stockMask stock=$stockMask'));
+
+    ctrl.setReadOnlyMode(false);
+    expect(await ctrl.resetToStock(expectedSlot: 0), isTrue);
+    expect(backend.lastResetAllowedNetworkTypes, stockMask);
+
+    // Legacy snapshot without allowed_network_types stays valid and forwards null on reset.
+    final tmpLegacy = Directory.systemTemp.createTempSync('band_ctrl_rat_legacy_');
+    addTearDown(() {
+      if (tmpLegacy.existsSync()) tmpLegacy.deleteSync(recursive: true);
+    });
+    final snapDir = Directory('${tmpLegacy.path}${Platform.pathSeparator}snapshots')
+      ..createSync(recursive: true);
+    File('${snapDir.path}${Platform.pathSeparator}stock_snapshot_mediatek_at_slot_0.json')
+        .writeAsStringSync(
+          jsonEncode({
+            'slot': 0,
+            'backend': 'mediatek_at',
+            'device_id': 'test-device-origin-1',
+            'captured_at': DateTime.now().toUtc().toIso8601String(),
+            'selection': {
+              'lte': ['b1', 'b3', 'b7'],
+              'umts': ['b1', 'b8'],
+            },
+            'raw_restore_cmd':
+                'AT+EPBSEH="0000009A","00000081","00000045","00000001"',
+          }),
+        );
+    final ctrlLegacy = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmpLegacy),
+    );
+    addTearDown(ctrlLegacy.dispose);
+    await ctrlLegacy.initialize();
+    expect(ctrlLegacy.hasValidStockSnapshot, isTrue);
+    expect(ctrlLegacy.stockSnapshot?.allowedNetworkTypes, isNull);
+    ctrlLegacy.setReadOnlyMode(false);
+    expect(await ctrlLegacy.resetToStock(expectedSlot: 0), isTrue);
+    expect(backend.lastResetAllowedNetworkTypes, isNull);
   });
 }
 
