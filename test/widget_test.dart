@@ -55,16 +55,57 @@ void main() {
     expect(find.text('Live: B3'), findsOneWidget);
     expect(find.text('3 / 3 enabled'), findsOneWidget);
 
+    void expectDisabledTitle(String label) {
+      final rich = tester.widget<RichText>(
+        find.text('$label (DISABLED)', findRichText: true),
+      );
+      final spans = <TextSpan>[];
+      void collect(TextSpan span) {
+        if (span.text != null) spans.add(span);
+        for (final child in span.children ?? const <InlineSpan>[]) {
+          if (child is TextSpan) collect(child);
+        }
+      }
+      collect(rich.text as TextSpan);
+      expect(spans.length, 2);
+      expect(spans[0].text, label);
+      expect(spans[0].style?.decoration, TextDecoration.lineThrough);
+      expect(spans[1].text, ' (DISABLED)');
+      expect(spans[1].style?.decoration, isNot(TextDecoration.lineThrough));
+    }
+
     await tester.tap(find.text('Deselect All').first);
     await tester.pump();
     expect(find.text('0 / 3 enabled'), findsOneWidget);
     expect(find.text('Pending: +0 / -3'), findsOneWidget);
+    expectDisabledTitle('LTE');
 
     await tester.ensureVisible(find.text('Select All').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Select All').first);
     await tester.pump();
     expect(find.text('3 / 3 enabled'), findsOneWidget);
+    expect(find.text('LTE (DISABLED)', findRichText: true), findsNothing);
+    expect(find.text('LTE'), findsOneWidget);
+
+    // Manually toggling off the last band shows struck-through + (DISABLED); re-enabling clears it.
+    for (final code in ['B1', 'B3', 'B7']) {
+      final tile = find.widgetWithText(SwitchListTile, code);
+      await tester.ensureVisible(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(tile);
+      await tester.pump();
+    }
+    expect(find.text('0 / 3 enabled'), findsOneWidget);
+    expectDisabledTitle('LTE');
+
+    final b1Tile = find.widgetWithText(SwitchListTile, 'B1');
+    await tester.ensureVisible(b1Tile);
+    await tester.pumpAndSettle();
+    await tester.tap(b1Tile);
+    await tester.pump();
+    expect(find.text('1 / 3 enabled'), findsOneWidget);
+    expect(find.text('LTE (DISABLED)', findRichText: true), findsNothing);
 
     // Switch to Log tab -> search bar & autoscroll gone, prior session log visible, INFO default
     await tester.tap(find.byIcon(Icons.receipt_long_outlined));

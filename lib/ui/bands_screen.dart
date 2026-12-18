@@ -411,6 +411,9 @@ class _RatFamilyCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final enabledCount = controller.enabledCountForFamily(family.rat);
     final total = family.bands.length;
+    final isDisabled = enabledCount == 0;
+    final titleStyle = Theme.of(context).textTheme.titleMedium;
+    final scheme = Theme.of(context).colorScheme;
     final liveKeys = controller.liveChannels
         .where(
           (c) =>
@@ -425,10 +428,29 @@ class _RatFamilyCard extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: ExpansionTile(
         initiallyExpanded: family.rat.startsWith('nr') || family.rat == 'lte',
-        title: Text(
-          family.label,
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
+        title: isDisabled
+            ? Text.rich(
+                TextSpan(
+                  style: titleStyle,
+                  children: [
+                    TextSpan(
+                      text: family.label,
+                      style: titleStyle?.copyWith(
+                        decoration: TextDecoration.lineThrough,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    TextSpan(
+                      text: ' (DISABLED)',
+                      style: titleStyle?.copyWith(
+                        color: scheme.error,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : Text(family.label, style: titleStyle),
         subtitle: Text('$enabledCount / $total enabled'),
         children: [
           Padding(
