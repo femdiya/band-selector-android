@@ -392,6 +392,51 @@ void main() {
     expect(find.text('Open Settings'), findsNothing);
     expect(backend.dismissBannerCalls, 1);
   });
+
+  testWidgets('Live RF banner formats active CA, camped idle, and empty states', (
+    WidgetTester tester,
+  ) async {
+    final logs = LogStore();
+    final backend = _LiveRfFakeBackend();
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: _MemoryStockSnapshotStore(),
+    );
+    addTearDown(() {
+      ctrl.dispose();
+      backend.dispose();
+    });
+
+    backend.channels = const [
+      LiveChannelBand(rat: 'lte', bandKey: 'b3', code: 'B3', role: 'primary'),
+      LiveChannelBand(rat: 'lte', bandKey: 'b7', code: 'B7', role: 'ca_secondary'),
+      LiveChannelBand(rat: 'lte', bandKey: 'b1', code: 'B1', role: 'ca_secondary'),
+    ];
+    await ctrl.initialize();
+    await tester.pumpWidget(BandSelectorApp(controller: ctrl));
+    await tester.pumpAndSettle();
+    expect(find.text('Live: B3 · B7 (CA) · B1 (CA)'), findsOneWidget);
+
+    backend.channels = const [
+      LiveChannelBand(rat: 'lte', bandKey: 'b7', code: 'B7', role: 'camped'),
+    ];
+    await ctrl.refreshBands();
+    await tester.pumpAndSettle();
+    expect(find.text('Live: B7 (idle)'), findsOneWidget);
+
+    backend.channels = const [];
+    await ctrl.refreshBands();
+    await tester.pumpAndSettle();
+    expect(find.text('Live: idle / no active RF band data'), findsOneWidget);
+  });
+}
+
+class _LiveRfFakeBackend extends FakeBandBackend {
+  List<LiveChannelBand> channels = const [];
+
+  @override
+  Future<List<LiveChannelBand>> liveRf(int slot) async => channels;
 }
 
 class _MemoryStockSnapshotStore extends StockSnapshotStore {

@@ -390,7 +390,11 @@ class _LiveRfBanner extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final summary = channels.isEmpty
         ? 'Live: idle / no active RF band data'
-        : 'Live: ${channels.map((c) => c.role == 'ca_secondary' ? '${c.code} (CA)' : c.code).join(' · ')}';
+        : 'Live: ${channels.map((c) => switch (c.role) {
+            'ca_secondary' => '${c.code} (CA)',
+            'camped' => '${c.code} (idle)',
+            _ => c.code,
+          }).join(' · ')}';
     return Card(
       color: scheme.primaryContainer,
       child: Padding(
