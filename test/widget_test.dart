@@ -115,6 +115,11 @@ void main() {
     expect(find.byTooltip('Auto-scroll enabled'), findsNothing);
     expect(find.byTooltip('Jump to bottom'), findsOneWidget);
     expect(find.byTooltip('Clear logs'), findsOneWidget);
+    final expectedLocalTime = DateTime.parse('2026-12-17T10:00:00.000Z')
+        .toLocal()
+        .toIso8601String()
+        .substring(11, 23);
+    expect(find.text(expectedLocalTime), findsOneWidget);
     expect(find.textContaining('Restored prior session log'), findsOneWidget);
     expect(find.textContaining('Silent background DEBUG trace'), findsNothing);
     expect(find.textContaining('DEBUG ('), findsNothing);

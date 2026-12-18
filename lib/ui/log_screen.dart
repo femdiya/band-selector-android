@@ -207,7 +207,7 @@ class _LogEntryTile extends StatelessWidget {
       LogLevel.info => (scheme.primaryContainer, scheme.onPrimaryContainer),
     };
 
-    final timeOnly = entry.timestamp.toIso8601String().substring(11, 23);
+    final timeOnly = entry.timestamp.toLocal().toIso8601String().substring(11, 23);
 
     return Card(
       child: InkWell(
