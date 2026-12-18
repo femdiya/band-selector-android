@@ -113,9 +113,8 @@ jobs:
       - name: Cross-compile bandd for arm64-v8a & verify 16KB ELF alignment
         if: steps.bandd-cache.outputs.cache-hit != 'true'
         working-directory: rust
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
         run: |
+          ANDROID_NDK_HOME="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}"
           TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android28-clang"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${TOOLCHAIN}/llvm-ar"
@@ -160,9 +159,9 @@ jobs:
 
       - name: Build shrunk Release APK (R8 Full Mode, un-obfuscated)
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
           BANDD_SKIP_RUST: "true"
         run: |
+          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}"
           chmod +x android/app/src/main/jniLibs/arm64-v8a/libbandd.so
           flutter build apk --release --target-platform android-arm64 --no-pub
           if [ -s build/app/outputs/mapping/release/missing_rules.txt ]; then
