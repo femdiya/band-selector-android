@@ -33,7 +33,6 @@ class BandController extends ChangeNotifier {
   String _selinuxEnforce = 'unknown';
   String _rootIdLine = 'unknown';
   String? _deviceId;
-  String? _activeMockProfile;
   String? _lastError;
   String? _lastNotice;
 
@@ -48,11 +47,7 @@ class BandController extends ChangeNotifier {
   Map<String, dynamic> _mtkServiceProbe = const {};
   int _selectedSlot = 0;
 
-  final Map<int, StockSnapshot> _mockStockSnapshots = {};
   Map<String, Set<String>> _staged = {};
-
-  bool _isMockBackend(String backend) =>
-      _activeMockProfile != null || backend.startsWith('mock_');
 
   bool _isCurrentOp(int epoch) => !_disposed && _opEpoch == epoch;
 
@@ -90,11 +85,9 @@ class BandController extends ChangeNotifier {
         existing.selection.isEmpty) {
       return false;
     }
-    if (!_isMockBackend(snap.backend)) {
-      final currentDeviceId = _deviceId?.trim() ?? '';
-      if (currentDeviceId.isEmpty || existing.deviceId != currentDeviceId) {
-        return false;
-      }
+    final currentDeviceId = _deviceId?.trim() ?? '';
+    if (currentDeviceId.isEmpty || existing.deviceId != currentDeviceId) {
+      return false;
     }
     if (snap.rawRestoreCmd != null &&
         (existing.rawRestoreCmd?.trim().isEmpty ?? true)) {
@@ -133,7 +126,6 @@ class BandController extends ChangeNotifier {
   bool get rootGranted => _rootGranted;
   String get rootManager => _rootManager;
   String get selinuxContext => _selinuxContext;
-  String? get activeMockProfile => _activeMockProfile;
   String? get lastError => _lastError;
   String? get lastNotice => _lastNotice;
   ProbeInfo? get probe => _probe;
@@ -212,10 +204,9 @@ class BandController extends ChangeNotifier {
     return true;
   }
 
-  Future<void> initialize({String? mockProfile}) async {
+  Future<void> initialize() async {
     await _runExclusive((epoch) async {
       _logSub ??= _backend.logEvents.listen(_logs.logFromEvent);
-      _activeMockProfile = mockProfile;
       _deviceId = null;
       _probe = null;
       _simSlots = const [];
@@ -226,7 +217,6 @@ class BandController extends ChangeNotifier {
       _selinuxEnforce = 'unknown';
       _rootIdLine = 'unknown';
       _selectedSlot = 0;
-      _mockStockSnapshots.clear();
       _clearSlotState();
       _safeNotify();
 
@@ -252,18 +242,17 @@ class BandController extends ChangeNotifier {
 
         _emitEnvironmentDiagnostics();
 
-        if (!_rootGranted && mockProfile == null) {
+        if (!_rootGranted) {
           _logs.warn(
             'controller',
             'Root (su) not granted; hardware band control unavailable',
             {'selinux': _selinuxContext, 'enforce': _selinuxEnforce},
           );
-          _lastError =
-              'Root access (su) is required for modem access. Grant su or open Demo Mock from the menu.';
+          _lastError = 'Root access (su) is required for modem access.';
           return;
         }
 
-        await _backend.start(mockProfile: mockProfile);
+        await _backend.start();
         if (!_isCurrentOp(epoch)) return;
         final probe = await _backend.probe();
         if (!_isCurrentOp(epoch)) return;
@@ -295,8 +284,6 @@ class BandController extends ChangeNotifier {
       }
     });
   }
-
-  Future<void> startMockMode(String profile) => initialize(mockProfile: profile);
 
   void setReadOnlyMode(bool readOnly) {
     if (_busy || _disposed) return;
@@ -332,7 +319,7 @@ class BandController extends ChangeNotifier {
   Future<void> refreshBands({bool keepStaged = false}) async {
     if (_busy || _disposed) return;
     if (_probe == null) {
-      await initialize(mockProfile: _activeMockProfile);
+      await initialize();
       return;
     }
     final targetSlot = _selectedSlot;
@@ -369,9 +356,6 @@ class BandController extends ChangeNotifier {
     _staged = state.staged;
     _liveChannels = state.liveChannels;
     _stockSnapshot = state.stockSnapshot;
-    if (_isMockBackend(state.snapshot.backend)) {
-      _mockStockSnapshots[state.slot] = state.stockSnapshot;
-    }
     final famSummary = state.snapshot.families
         .map(
           (f) =>
@@ -573,9 +557,6 @@ class BandController extends ChangeNotifier {
           return false;
         }
         _stockSnapshot = stock;
-        if (_isMockBackend(updated.backend)) {
-          _mockStockSnapshots[targetSlot] = stock;
-        }
         _snapshot = updated;
         _staged = updated.toEnabledSets();
         _liveChannels = live;
@@ -1031,7 +1012,7 @@ class BandController extends ChangeNotifier {
         'SIM ${s.slot + 1}: sub=${s.subscriptionId} display=${s.displayName} carrier=${s.carrierName} mcc=${s.mcc} mnc=${s.mnc}',
       '',
       '[Active State & Snapshot]',
-      'SelectedSlot: $_selectedSlot | ReadOnlyMode: $_readOnlyMode | MockProfile: ${_activeMockProfile ?? 'none'}',
+      'SelectedSlot: $_selectedSlot | ReadOnlyMode: $_readOnlyMode',
       'StockSnapshotVerified: $hasValidStockSnapshot',
       if (_stockSnapshot?.rawRestoreCmd != null)
         'StockRestoreCmd: ${_stockSnapshot!.rawRestoreCmd}',
@@ -1059,28 +1040,6 @@ class BandController extends ChangeNotifier {
   }
 
   Future<StockSnapshot> _resolveOrCaptureStockSnapshot(BandsSnapshot snap) async {
-    if (_isMockBackend(snap.backend)) {
-      final existing = _mockStockSnapshots[snap.slot];
-      if (existing != null && _isValidStockSnapshot(existing, snap)) {
-        return existing;
-      }
-      final created = StockSnapshot(
-        slot: snap.slot,
-        backend: snap.backend,
-        capturedAt: DateTime.now().toUtc(),
-        selection: snap.toSelectionMap(),
-        deviceId: _deviceId,
-        rawRestoreCmd: snap.rawRestoreCmd,
-      );
-      if (!_isValidStockSnapshot(created, snap)) {
-        throw const DaemonException(
-          code: 'stock_snapshot_required',
-          message: 'Verified stock snapshot cannot be empty.',
-        );
-      }
-      return created;
-    }
-
     final deviceId = _deviceId?.trim() ?? '';
     if (deviceId.isEmpty) {
       throw const DaemonException(

@@ -34,25 +34,20 @@ class BandsScreen extends StatelessWidget {
                             : () => controller.refreshBands(keepStaged: false),
                         icon: const Icon(Icons.refresh),
                       ),
-                      PopupMenuButton<String>(
-                        enabled: !controller.busy,
-                        onSelected: (action) =>
-                            _handleMenuAction(context, action),
-                        itemBuilder: (_) => [
-                          PopupMenuItem(
-                            value: 'reset_stock',
-                            enabled: controller.hasValidStockSnapshot,
-                            child: const Text('Reset to Stock'),
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: Tooltip(
+                          message: 'Reset to Stock',
+                          child: FilledButton.tonalIcon(
+                            onPressed:
+                                controller.busy ||
+                                    !controller.hasValidStockSnapshot
+                                ? null
+                                : () => _confirmAndResetToStock(context),
+                            icon: const Icon(Icons.restore),
+                            label: const Text('Reset'),
                           ),
-                          const PopupMenuItem(
-                            value: 'mock_mtk',
-                            child: Text('Demo Mock: Dimensity 9300+'),
-                          ),
-                          const PopupMenuItem(
-                            value: 'mock_qcom',
-                            child: Text('Demo Mock: Snapdragon'),
-                          ),
-                        ],
+                        ),
                       ),
                     ],
                   ),
@@ -143,37 +138,30 @@ class BandsScreen extends StatelessWidget {
     );
   }
 
-  Future<void> _handleMenuAction(BuildContext context, String action) async {
-    switch (action) {
-      case 'reset_stock':
-        if (!controller.hasValidStockSnapshot) return;
-        final slotAtDialogOpen = controller.selectedSlot;
-        final confirmed = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Reset to Stock Bands?'),
-            content: const Text(
-              'Restores the pre-write stock band mask captured for this SIM slot.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Reset to Stock'),
-              ),
-            ],
+  Future<void> _confirmAndResetToStock(BuildContext context) async {
+    if (!controller.hasValidStockSnapshot) return;
+    final slotAtDialogOpen = controller.selectedSlot;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Reset to Stock Bands?'),
+        content: const Text(
+          'Restores the pre-write stock band mask captured for this SIM slot.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
           ),
-        );
-        if (confirmed == true && context.mounted) {
-          await controller.resetToStock(expectedSlot: slotAtDialogOpen);
-        }
-      case 'mock_mtk':
-        await controller.startMockMode('dimensity9300');
-      case 'mock_qcom':
-        await controller.startMockMode('snapdragon');
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Reset to Stock'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && context.mounted) {
+      await controller.resetToStock(expectedSlot: slotAtDialogOpen);
     }
   }
 
@@ -214,8 +202,7 @@ class _BackendStatusCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final probe = controller.probe;
     final scheme = Theme.of(context).colorScheme;
-    final missingRoot =
-        !controller.rootGranted && controller.activeMockProfile == null;
+    final missingRoot = !controller.rootGranted;
     final startupFailed =
         probe == null && !controller.busy && controller.lastError != null;
     final showRecoveryActions =
@@ -275,33 +262,8 @@ class _BackendStatusCard extends StatelessWidget {
                   FilledButton.tonal(
                     onPressed: controller.busy
                         ? null
-                        : () => controller.initialize(
-                              mockProfile: controller.activeMockProfile,
-                            ),
-                    child: Text(
-                      missingRoot && controller.activeMockProfile == null
-                          ? 'Retry Root'
-                          : 'Retry',
-                    ),
-                  ),
-                  if (controller.activeMockProfile != null)
-                    OutlinedButton(
-                      onPressed: controller.busy
-                          ? null
-                          : () => controller.initialize(),
-                      child: const Text('Retry Root'),
-                    ),
-                  OutlinedButton(
-                    onPressed: controller.busy
-                        ? null
-                        : () => controller.startMockMode('dimensity9300'),
-                    child: const Text('Demo: Dimensity 9300+'),
-                  ),
-                  OutlinedButton(
-                    onPressed: controller.busy
-                        ? null
-                        : () => controller.startMockMode('snapdragon'),
-                    child: const Text('Demo: Snapdragon'),
+                        : () => controller.initialize(),
+                    child: Text(missingRoot ? 'Retry Root' : 'Retry'),
                   ),
                 ],
               ),
@@ -380,15 +342,10 @@ class _DualSimSelector extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final slots = controller.simSlots;
-    final showDual = slots.length >= 2 || controller.activeMockProfile != null;
-    if (!showDual) return const SizedBox.shrink();
+    if (slots.length < 2) return const SizedBox.shrink();
 
-    final sim1Label = slots.isNotEmpty
-        ? 'SIM 1 (${slots[0].displayName})'
-        : 'SIM 1';
-    final sim2Label = slots.length > 1
-        ? 'SIM 2 (${slots[1].displayName})'
-        : 'SIM 2';
+    final sim1Label = 'SIM 1 (${slots[0].displayName})';
+    final sim2Label = 'SIM 2 (${slots[1].displayName})';
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),

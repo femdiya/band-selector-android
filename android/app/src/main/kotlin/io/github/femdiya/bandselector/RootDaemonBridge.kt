@@ -85,10 +85,9 @@ class RootDaemonBridge(
             }
 
             "start" -> {
-                val mockProfile = call.argument<String>("mockProfile")
                 executor.execute {
                     try {
-                        val info = startDaemon(mockProfile)
+                        val info = startDaemon()
                         mainHandler.post { result.success(info) }
                     } catch (e: Exception) {
                         mainHandler.post {
@@ -194,7 +193,7 @@ class RootDaemonBridge(
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    private fun startDaemon(mockProfile: String?): Map<String, Any?> {
+    private fun startDaemon(): Map<String, Any?> {
         stopDaemon()
 
         val rawNativeLibDir = context.applicationInfo.nativeLibraryDir
@@ -208,33 +207,18 @@ class RootDaemonBridge(
             throw IllegalStateException("Unsafe native binary path: ${binFile.path}")
         }
 
-        val proc: Process
-        val mode: String
         val binSize = binFile.length()
-        if (!mockProfile.isNullOrBlank()) {
-            if (!Regex("^[a-z0-9_]+$").matches(mockProfile)) {
-                throw IllegalArgumentException("Invalid mock profile")
-            }
-            emitBridgeLog(
-                "INFO",
-                "Starting bandd in mock mode ($mockProfile)",
-                mapOf("binary" to binFile.path, "size_bytes" to binSize.toString()),
-            )
-            proc = ProcessBuilder(binFile.path, "--mock=$mockProfile").start()
-            mode = "mock:$mockProfile"
-        } else {
-            val shell = Shell.getShell()
-            if (Shell.isAppGrantedRoot() != true || !shell.isRoot) {
-                throw IllegalStateException("Root access (su) was not granted")
-            }
-            emitBridgeLog(
-                "INFO",
-                "Starting isolated root bandd daemon",
-                mapOf("binary" to binFile.path, "size_bytes" to binSize.toString()),
-            )
-            proc = ProcessBuilder("su", "-c", "exec '${binFile.path}'").start()
-            mode = "root"
+        val shell = Shell.getShell()
+        if (Shell.isAppGrantedRoot() != true || !shell.isRoot) {
+            throw IllegalStateException("Root access (su) was not granted")
         }
+        emitBridgeLog(
+            "INFO",
+            "Starting isolated root bandd daemon",
+            mapOf("binary" to binFile.path, "size_bytes" to binSize.toString()),
+        )
+        val proc = ProcessBuilder("su", "-c", "exec '${binFile.path}'").start()
+        val mode = "root"
 
         process = proc
         stdinWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))

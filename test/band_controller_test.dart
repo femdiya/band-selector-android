@@ -25,7 +25,7 @@ class FakeBandBackend implements BandBackendClient {
   int? lastSetSlot;
   String? lastResetRawRestoreCmd;
   List<SimSlotInfo> slots = const [];
-  Future<void> Function(String? mockProfile)? customStart;
+  Future<void> Function()? customStart;
   Future<BandsSnapshot> Function(int slot)? customGetBands;
   Future<BandsSnapshot> Function(
     int slot,
@@ -138,9 +138,9 @@ class FakeBandBackend implements BandBackendClient {
   };
 
   @override
-  Future<void> start({String? mockProfile}) async {
+  Future<void> start() async {
     if (customStart != null) {
-      await customStart!(mockProfile);
+      await customStart!();
     }
   }
 
@@ -353,7 +353,7 @@ void main() {
     expect(ctrl.validationError, contains('LTE anchor'));
   });
 
-  test('isolates mock snapshots and rejects incompatible legacy snapshots', () async {
+  test('rejects legacy mock and unbound snapshots', () async {
     final tmp = Directory.systemTemp.createTempSync('band_ctrl_snap_');
     final logs = LogStore(
       logDirProvider: () async => tmp,
@@ -370,15 +370,8 @@ void main() {
     final store = StockSnapshotStore(dirProvider: () async => tmp);
     final ctrl = BandController(backend: backend, logs: logs, snapshots: store);
 
-    // Demo mock must never write snapshot files to disk.
-    await ctrl.startMockMode('snapdragon');
-    final snapDir = Directory('${tmp.path}${Platform.pathSeparator}snapshots');
-    expect(
-      snapDir.existsSync() ? snapDir.listSync().whereType<File>() : const [],
-      isEmpty,
-    );
-
     // Legacy mock snapshot on disk must be rejected when initializing real backend.
+    final snapDir = Directory('${tmp.path}${Platform.pathSeparator}snapshots');
     await snapDir.create(recursive: true);
     final legacyFile = File(
       '${snapDir.path}${Platform.pathSeparator}stock_snapshot_slot_0.json',
@@ -758,7 +751,7 @@ void main() {
     addTearDown(backend.dispose);
 
     var attempts = 0;
-    backend.customStart = (_) async {
+    backend.customStart = () async {
       attempts++;
       if (attempts == 1) {
         throw const DaemonException(

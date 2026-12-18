@@ -10,7 +10,7 @@ abstract class BandBackendClient {
   Future<Map<String, dynamic>> environmentInfo();
   Future<Map<String, dynamic>> telephonyEnvironment();
   Future<Map<String, dynamic>> rootStatus();
-  Future<void> start({String? mockProfile});
+  Future<void> start();
   Future<void> stop();
   Future<ProbeInfo> probe();
   Future<BandsSnapshot> getBands(int slot);
@@ -90,10 +90,8 @@ class MethodChannelDaemonClient implements BandBackendClient, ExportChannelClien
   }
 
   @override
-  Future<void> start({String? mockProfile}) async {
-    await _daemon.invokeMethod('start', <String, dynamic>{
-      'mockProfile': ?mockProfile,
-    });
+  Future<void> start() async {
+    await _daemon.invokeMethod('start');
   }
 
   @override

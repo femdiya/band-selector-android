@@ -181,37 +181,63 @@ void main() {
     expect(ctrl.snapshot?.slot, 1);
   });
 
-  testWidgets('Reset to Stock menu item is disabled without valid stock snapshot', (
+  testWidgets('Standalone Reset button is disabled without valid stock snapshot and opens dialog when ready', (
     WidgetTester tester,
   ) async {
     final logs = LogStore();
-    final backend = FakeBandBackend(deviceId: '');
-    final ctrl = BandController(
-      backend: backend,
+    final noIdBackend = FakeBandBackend(deviceId: '');
+    final ctrlNoStock = BandController(
+      backend: noIdBackend,
       logs: logs,
       snapshots: _MemoryStockSnapshotStore(),
     );
     addTearDown(() {
-      ctrl.dispose();
-      backend.dispose();
+      ctrlNoStock.dispose();
+      noIdBackend.dispose();
     });
 
-    await ctrl.initialize();
-    expect(ctrl.hasValidStockSnapshot, isFalse);
+    await ctrlNoStock.initialize();
+    expect(ctrlNoStock.hasValidStockSnapshot, isFalse);
 
-    await tester.pumpWidget(BandSelectorApp(controller: ctrl));
+    await tester.pumpWidget(BandSelectorApp(controller: ctrlNoStock));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
-    final resetItem = tester.widget<PopupMenuItem<String>>(
-      find.ancestor(
-        of: find.text('Reset to Stock'),
-        matching: find.byType(PopupMenuItem<String>),
-      ),
+    expect(find.byIcon(Icons.more_vert), findsNothing);
+    expect(find.byType(PopupMenuButton<String>), findsNothing);
+    expect(find.byTooltip('Reset to Stock'), findsOneWidget);
+    final disabledReset = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, 'Reset'),
     );
-    expect(resetItem.enabled, isFalse);
+    expect(disabledReset.onPressed, isNull);
     expect(find.text('Copy Diagnostics'), findsNothing);
+
+    final readyBackend = FakeBandBackend();
+    final ctrlReady = BandController(
+      backend: readyBackend,
+      logs: logs,
+      snapshots: _MemoryStockSnapshotStore(),
+    );
+    addTearDown(() {
+      ctrlReady.dispose();
+      readyBackend.dispose();
+    });
+
+    await ctrlReady.initialize();
+    expect(ctrlReady.hasValidStockSnapshot, isTrue);
+
+    await tester.pumpWidget(BandSelectorApp(controller: ctrlReady));
+    await tester.pumpAndSettle();
+
+    final enabledReset = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, 'Reset'),
+    );
+    expect(enabledReset.onPressed, isNotNull);
+
+    await tester.tap(find.text('Reset'));
+    await tester.pumpAndSettle();
+    expect(find.text('Reset to Stock Bands?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('Shows Daemon Startup Failed and recovers via Retry when root is granted', (
@@ -220,7 +246,7 @@ void main() {
     final logs = LogStore();
     final backend = FakeBandBackend(rootGranted: true);
     var attempts = 0;
-    backend.customStart = (_) async {
+    backend.customStart = () async {
       attempts++;
       if (attempts == 1) {
         throw const DaemonException(
@@ -247,8 +273,8 @@ void main() {
     expect(find.text('Daemon Startup Failed'), findsOneWidget);
     expect(find.text('Initializing daemon...'), findsNothing);
     expect(find.text('Retry'), findsOneWidget);
-    expect(find.text('Demo: Dimensity 9300+'), findsOneWidget);
-    expect(find.text('Demo: Snapdragon'), findsOneWidget);
+    expect(find.text('Demo: Dimensity 9300+'), findsNothing);
+    expect(find.text('Demo: Snapdragon'), findsNothing);
 
     await tester.tap(find.text('Retry'));
     await tester.pumpAndSettle();
