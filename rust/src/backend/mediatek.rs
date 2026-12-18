@@ -1450,42 +1450,174 @@ fn encode_rild_atci_frame(cmd: &str) -> Result<Vec<u8>, BackendError> {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
+const ATCI_SIM_PROP: &str = "persist.vendor.service.atci.sim";
+
+#[cfg_attr(not(unix), allow(dead_code))]
+trait AtciSimPropStore {
+    fn get_atci_sim(&self) -> Result<Option<String>, BackendError>;
+    fn set_atci_sim(&self, value: &str) -> Result<(), BackendError>;
+}
+
+#[cfg(unix)]
+struct AndroidPropStore;
+
+#[cfg(unix)]
+impl AtciSimPropStore for AndroidPropStore {
+    fn get_atci_sim(&self) -> Result<Option<String>, BackendError> {
+        let output = std::process::Command::new("getprop")
+            .arg(ATCI_SIM_PROP)
+            .output()
+            .map_err(|e| {
+                BackendError::new(
+                    ErrorCode::TransportError,
+                    format!("Failed running getprop {ATCI_SIM_PROP}: {e}"),
+                )
+            })?;
+        if !output.status.success() {
+            return Err(BackendError::new(
+                ErrorCode::TransportError,
+                format!("getprop {ATCI_SIM_PROP} exited with {}", output.status),
+            ));
+        }
+        let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if val.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(val))
+        }
+    }
+
+    fn set_atci_sim(&self, value: &str) -> Result<(), BackendError> {
+        let output = std::process::Command::new("setprop")
+            .arg(ATCI_SIM_PROP)
+            .arg(value)
+            .output()
+            .map_err(|e| {
+                BackendError::new(
+                    ErrorCode::TransportError,
+                    format!("Failed running setprop {ATCI_SIM_PROP}: {e}"),
+                )
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(BackendError::new(
+                ErrorCode::TransportError,
+                format!(
+                    "setprop {ATCI_SIM_PROP} '{value}' failed ({}){}",
+                    output.status,
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr}")
+                    }
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct AtciSimPropGuard<'a, S: AtciSimPropStore> {
+    store: &'a S,
+    restore_to: Option<Option<String>>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl<'a, S: AtciSimPropStore> AtciSimPropGuard<'a, S> {
+    fn acquire(store: &'a S, slot: u8) -> Result<Self, BackendError> {
+        if slot > 1 {
+            return Err(BackendError::new(
+                ErrorCode::ProtocolError,
+                format!("Unsupported MediaTek SIM slot {slot} (expected 0 or 1)."),
+            ));
+        }
+        let target = slot.to_string();
+        let orig = store.get_atci_sim()?;
+        let effective_orig = orig.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        // mtkfusionrild defaults unset/empty persist.vendor.service.atci.sim to slot 0.
+        if effective_orig.unwrap_or("0") == target {
+            return Ok(Self {
+                store,
+                restore_to: None,
+            });
+        }
+        store.set_atci_sim(&target)?;
+        // Arm restore before readback so partial/clamped writes still clean up.
+        let guard = Self {
+            store,
+            restore_to: Some(orig),
+        };
+        let readback = store.get_atci_sim()?;
+        let effective_rb = readback.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if effective_rb != Some(target.as_str()) {
+            let mut f = BTreeMap::new();
+            f.insert("target".into(), target.clone());
+            f.insert("readback".into(), readback.unwrap_or_default());
+            emit_log(
+                LogLevel::Warn,
+                "bandd.mtk",
+                "ATCI slot routing property readback mismatch; aborting AT send",
+                Some(f),
+            );
+            return Err(BackendError::new(
+                ErrorCode::TransportError,
+                format!("Failed to switch {ATCI_SIM_PROP} to '{target}': readback did not match."),
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl<S: AtciSimPropStore> Drop for AtciSimPropGuard<'_, S> {
+    fn drop(&mut self) {
+        let Some(orig) = self.restore_to.take() else {
+            return;
+        };
+        let restore_val = orig.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let ok = match restore_val {
+            Some(v) => self.store.set_atci_sim(v).is_ok(),
+            None => self.store.set_atci_sim("").is_ok() || self.store.set_atci_sim("0").is_ok(),
+        };
+        if !ok {
+            let mut f = BTreeMap::new();
+            f.insert("restore_to".into(), restore_val.unwrap_or("0").to_string());
+            emit_log(
+                LogLevel::Warn,
+                "bandd.mtk",
+                "Failed restoring ATCI slot routing property",
+                Some(f),
+            );
+        }
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SlotChannelPlan {
-    sockets: Vec<&'static str>,
+    sockets: Vec<(&'static str, Option<u8>)>,
     pttys: Vec<&'static str>,
     allow_ttyc_scan: bool,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn plan_mediatek_slot_channels(slot: u8, props: &BTreeMap<String, String>) -> SlotChannelPlan {
-    let atci_sim = props
-        .get("persist.vendor.service.atci.sim")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+fn plan_mediatek_slot_channels(slot: u8) -> SlotChannelPlan {
     match slot {
-        0 => {
-            let mut sockets = Vec::new();
-            if atci_sim.is_none() || atci_sim == Some("0") {
-                sockets.push("/dev/socket/rild-atci");
-            }
-            SlotChannelPlan {
-                sockets,
-                pttys: vec!["/dev/radio/atci1", "/dev/radio/pttycmd1"],
-                allow_ttyc_scan: true,
-            }
-        }
-        1 => {
-            let mut sockets = vec!["/dev/socket/rild-atci2"];
-            if atci_sim == Some("1") {
-                sockets.push("/dev/socket/rild-atci");
-            }
-            SlotChannelPlan {
-                sockets,
-                pttys: vec!["/dev/radio/atci2", "/dev/radio/ptty2cmd1"],
-                allow_ttyc_scan: false,
-            }
-        }
+        0 => SlotChannelPlan {
+            sockets: vec![("/dev/socket/rild-atci", Some(0))],
+            pttys: vec!["/dev/radio/atci1", "/dev/radio/pttycmd1"],
+            allow_ttyc_scan: true,
+        },
+        1 => SlotChannelPlan {
+            // Prefer dedicated slot-2 socket before routing via shared rild-atci.
+            sockets: vec![
+                ("/dev/socket/rild-atci2", None),
+                ("/dev/socket/rild-atci", Some(1)),
+            ],
+            pttys: vec!["/dev/radio/atci2", "/dev/radio/ptty2cmd1"],
+            allow_ttyc_scan: false,
+        },
         _ => SlotChannelPlan {
             sockets: Vec::new(),
             pttys: Vec::new(),
@@ -1519,29 +1651,37 @@ fn open_mediatek_transport(
     slot: u8,
     props: &BTreeMap<String, String>,
 ) -> Result<Box<dyn AtTransport>, BackendError> {
-    if let Some(atci_sim) = props.get("persist.vendor.service.atci.sim") {
+    if let Some(atci_sim) = props.get(ATCI_SIM_PROP) {
         let mut f = BTreeMap::new();
-        f.insert("persist.vendor.service.atci.sim".into(), atci_sim.clone());
+        f.insert(ATCI_SIM_PROP.into(), atci_sim.clone());
         f.insert("requested_slot".into(), slot.to_string());
         emit_log(
             LogLevel::Debug,
             "bandd.mtk",
-            "Observed MTK ATCI slot routing property (read-only)",
+            "Observed startup MTK ATCI slot routing property",
             Some(f),
         );
     }
 
-    let plan = plan_mediatek_slot_channels(slot, props);
+    let plan = plan_mediatek_slot_channels(slot);
     let mut errors = Vec::new();
-    for sock_path in plan.sockets {
+    for (sock_path, routed_slot) in plan.sockets {
+        if !std::path::Path::new(sock_path).exists() {
+            errors.push(format!("{sock_path}: missing"));
+            continue;
+        }
         let mut transport = UnixAtTransport::Socket {
             path: sock_path.to_string(),
+            routed_slot,
         };
         match probe_at_transport(&mut transport) {
             Ok(()) => {
                 let mut f = BTreeMap::new();
                 f.insert("slot".into(), slot.to_string());
                 f.insert("channel".into(), sock_path.to_string());
+                if let Some(rs) = routed_slot {
+                    f.insert("routed_slot".into(), rs.to_string());
+                }
                 emit_log(
                     LogLevel::Debug,
                     "bandd.mtk",
@@ -1623,16 +1763,21 @@ fn open_mediatek_transport(
     emit_log(
         LogLevel::Debug,
         "bandd.mtk",
-        "All direct MTK AT channels failed; OEM bridge required",
+        "All direct MTK AT channels failed",
         Some(f),
     );
 
+    let detail = if errors.is_empty() {
+        "no candidate channels configured for this slot".to_string()
+    } else {
+        errors.join("; ")
+    };
     Err(BackendError::new(
         ErrorCode::TransportRequiresOemBridge,
-        "Raw MTK AT channels unavailable or blocked; use IMtkRadioExModem RootService fallback.",
+        format!("No usable MediaTek AT channel for slot {slot}: {detail}"),
     )
     .with_hint(
-        "App will route AT commands via IMtkRadioExModem::sendAtciRequest over libsu RootService.",
+        "Verify root/SELinux access to /dev/socket/rild-atci, dedicated slot sockets, and setprop access to persist.vendor.service.atci.sim.",
     )
     .with_details(serde_json::json!({
         "slot": slot,
@@ -1712,15 +1857,21 @@ fn open_serial_at(path: &str) -> Result<UnixAtTransport, BackendError> {
 
 #[cfg(unix)]
 enum UnixAtTransport {
-    Socket { path: String },
-    File { path: String, file: std::fs::File },
+    Socket {
+        path: String,
+        routed_slot: Option<u8>,
+    },
+    File {
+        path: String,
+        file: std::fs::File,
+    },
 }
 
 #[cfg(unix)]
 impl UnixAtTransport {
     fn transport_name_str(&self) -> &str {
         match self {
-            Self::Socket { path } | Self::File { path, .. } => path,
+            Self::Socket { path, .. } | Self::File { path, .. } => path,
         }
     }
 
@@ -1736,8 +1887,13 @@ impl UnixAtTransport {
         let path = self.transport_name_str().to_string();
         let deadline = Instant::now() + timeout;
         let res = match self {
-            Self::Socket { .. } => {
+            Self::Socket { routed_slot, .. } => {
                 let frame = encode_rild_atci_frame(cmd)?;
+                let store = AndroidPropStore;
+                let _atci_guard = match *routed_slot {
+                    Some(slot) => Some(AtciSimPropGuard::acquire(&store, slot)?),
+                    None => None,
+                };
                 let mut stream =
                     UnixStream::connect(&path).map_err(|e| classify_io_error(&path, &e))?;
                 let rem = deadline
@@ -2154,33 +2310,126 @@ mod tests {
 
     #[test]
     fn slot_channel_plan_isolates_sim2_from_sim1_channels() {
-        let empty = BTreeMap::new();
-        let p0 = plan_mediatek_slot_channels(0, &empty);
-        assert_eq!(p0.sockets, vec!["/dev/socket/rild-atci"]);
+        let p0 = plan_mediatek_slot_channels(0);
+        assert_eq!(p0.sockets, vec![("/dev/socket/rild-atci", Some(0))]);
         assert_eq!(p0.pttys, vec!["/dev/radio/atci1", "/dev/radio/pttycmd1"]);
         assert!(p0.allow_ttyc_scan);
 
-        let p1 = plan_mediatek_slot_channels(1, &empty);
-        assert_eq!(p1.sockets, vec!["/dev/socket/rild-atci2"]);
+        let p1 = plan_mediatek_slot_channels(1);
+        assert_eq!(
+            p1.sockets,
+            vec![
+                ("/dev/socket/rild-atci2", None),
+                ("/dev/socket/rild-atci", Some(1)),
+            ]
+        );
         assert_eq!(p1.pttys, vec!["/dev/radio/atci2", "/dev/radio/ptty2cmd1"]);
         assert!(!p1.allow_ttyc_scan);
 
-        let mut sim0_prop = BTreeMap::new();
-        sim0_prop.insert("persist.vendor.service.atci.sim".into(), "0".into());
-        let p1_with_sim0 = plan_mediatek_slot_channels(1, &sim0_prop);
-        assert!(!p1_with_sim0.sockets.contains(&"/dev/socket/rild-atci"));
-
-        let mut sim1_prop = BTreeMap::new();
-        sim1_prop.insert("persist.vendor.service.atci.sim".into(), "1".into());
-        let p0_with_sim1 = plan_mediatek_slot_channels(0, &sim1_prop);
-        assert!(!p0_with_sim1.sockets.contains(&"/dev/socket/rild-atci"));
-        let p1_with_sim1 = plan_mediatek_slot_channels(1, &sim1_prop);
-        assert!(p1_with_sim1.sockets.contains(&"/dev/socket/rild-atci"));
-
-        let p2 = plan_mediatek_slot_channels(2, &empty);
+        let p2 = plan_mediatek_slot_channels(2);
         assert!(p2.sockets.is_empty());
         assert!(p2.pttys.is_empty());
         assert!(!p2.allow_ttyc_scan);
+    }
+
+    #[test]
+    fn atci_sim_prop_guard_switches_verifies_restores_and_fails_closed() {
+        use std::cell::RefCell;
+
+        struct FakePropStore {
+            val: RefCell<Option<String>>,
+            writes: RefCell<Vec<String>>,
+            fail_set: bool,
+            clamp_to: Option<Option<String>>,
+        }
+
+        impl FakePropStore {
+            fn new(initial: Option<&str>) -> Self {
+                Self {
+                    val: RefCell::new(initial.map(str::to_string)),
+                    writes: RefCell::new(Vec::new()),
+                    fail_set: false,
+                    clamp_to: None,
+                }
+            }
+        }
+
+        impl AtciSimPropStore for FakePropStore {
+            fn get_atci_sim(&self) -> Result<Option<String>, BackendError> {
+                Ok(self.val.borrow().clone())
+            }
+
+            fn set_atci_sim(&self, value: &str) -> Result<(), BackendError> {
+                if self.fail_set {
+                    return Err(BackendError::new(
+                        ErrorCode::TransportError,
+                        "setprop denied",
+                    ));
+                }
+                self.writes.borrow_mut().push(value.to_string());
+                let stored = match &self.clamp_to {
+                    Some(clamped) => clamped.clone(),
+                    None if value.is_empty() => None,
+                    None => Some(value.to_string()),
+                };
+                *self.val.borrow_mut() = stored;
+                Ok(())
+            }
+        }
+
+        // Slot 0 is a no-op with zero writes when unset or "0".
+        for init in [None, Some("0")] {
+            let store = FakePropStore::new(init);
+            {
+                let _g = AtciSimPropGuard::acquire(&store, 0).expect("slot 0 noop");
+                assert!(store.writes.borrow().is_empty());
+            }
+            assert!(store.writes.borrow().is_empty());
+            assert_eq!(store.val.borrow().as_deref(), init);
+        }
+
+        // Slot 1 switches unset -> "1" and restores to unset on drop.
+        let unset_store = FakePropStore::new(None);
+        {
+            let _g = AtciSimPropGuard::acquire(&unset_store, 1).expect("slot 1 switch");
+            assert_eq!(unset_store.val.borrow().as_deref(), Some("1"));
+        }
+        assert_eq!(unset_store.val.borrow().as_deref(), None);
+        assert_eq!(*unset_store.writes.borrow(), vec!["1", ""]);
+
+        // Slot 0 switches "1" -> "0" and restores "1" on drop.
+        let sim1_store = FakePropStore::new(Some("1"));
+        {
+            let _g = AtciSimPropGuard::acquire(&sim1_store, 0).expect("slot 0 switch");
+            assert_eq!(sim1_store.val.borrow().as_deref(), Some("0"));
+        }
+        assert_eq!(sim1_store.val.borrow().as_deref(), Some("1"));
+        assert_eq!(*sim1_store.writes.borrow(), vec!["0", "1"]);
+
+        // Readback mismatch fails closed and still restores original value.
+        let mut clamped_store = FakePropStore::new(Some("0"));
+        clamped_store.clamp_to = Some(Some("9".to_string()));
+        let err = AtciSimPropGuard::acquire(&clamped_store, 1)
+            .err()
+            .expect("mismatch error");
+        assert_eq!(err.code, ErrorCode::TransportError);
+        assert_eq!(*clamped_store.writes.borrow(), vec!["1", "0"]);
+
+        // setprop failure fails closed with TransportError.
+        let mut denied_store = FakePropStore::new(Some("0"));
+        denied_store.fail_set = true;
+        let err2 = AtciSimPropGuard::acquire(&denied_store, 1)
+            .err()
+            .expect("setprop error");
+        assert_eq!(err2.code, ErrorCode::TransportError);
+        assert!(denied_store.writes.borrow().is_empty());
+
+        // Slot > 1 fails closed.
+        let bad_slot_store = FakePropStore::new(None);
+        let err3 = AtciSimPropGuard::acquire(&bad_slot_store, 2)
+            .err()
+            .expect("bad slot");
+        assert_eq!(err3.code, ErrorCode::ProtocolError);
     }
 
     #[test]
