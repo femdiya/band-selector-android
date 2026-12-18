@@ -197,11 +197,14 @@ class RootDaemonBridge(
     private fun startDaemon(mockProfile: String?): Map<String, Any?> {
         stopDaemon()
 
-        val binFile = File(context.applicationInfo.nativeLibraryDir, "libbandd.so").canonicalFile
-        if (!binFile.exists() || !binFile.canExecute()) {
-            throw IllegalStateException("bandd binary missing or not executable at ${binFile.path}")
-        }
-        if (!Regex("^[A-Za-z0-9/._-]+$").matches(binFile.path)) {
+        val rawNativeLibDir = context.applicationInfo.nativeLibraryDir
+            ?.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Native library directory unavailable")
+        val binFile = validateNativeBinaryFile(
+            File(rawNativeLibDir),
+            File(rawNativeLibDir, "libbandd.so"),
+        )
+        if (!isSafeNativeBinaryPath(binFile.path)) {
             throw IllegalStateException("Unsafe native binary path: ${binFile.path}")
         }
 
@@ -398,5 +401,30 @@ class RootDaemonBridge(
         is JSONObject -> jsonObjectToMap(v)
         is JSONArray -> jsonArrayToList(v)
         else -> v
+    }
+
+    internal companion object {
+        // Android 11+ package paths include randomized Base64 segments with '~' and '=' (plus '+'/'@'/',' on some ROMs).
+        private val SAFE_BINARY_PATH_REGEX = Regex("^[A-Za-z0-9/._~=+@,-]+$")
+
+        internal fun validateNativeBinaryFile(
+            nativeLibDir: File,
+            binFile: File,
+        ): File {
+            val canonicalDir = nativeLibDir.canonicalFile
+            val canonicalBin = binFile.canonicalFile
+            if (canonicalBin.parentFile != canonicalDir || canonicalBin.name != "libbandd.so") {
+                throw IllegalStateException("Unexpected native binary location: ${canonicalBin.path}")
+            }
+            if (!canonicalBin.isFile || !canonicalBin.canExecute()) {
+                throw IllegalStateException("bandd binary missing or not executable at ${canonicalBin.path}")
+            }
+            return canonicalBin
+        }
+
+        internal fun isSafeNativeBinaryPath(path: String): Boolean {
+            if (!path.startsWith("/") || path.contains("..")) return false
+            return SAFE_BINARY_PATH_REGEX.matches(path)
+        }
     }
 }

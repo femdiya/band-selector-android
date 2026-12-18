@@ -213,6 +213,50 @@ void main() {
     expect(resetItem.enabled, isFalse);
     expect(find.text('Copy Diagnostics'), findsNothing);
   });
+
+  testWidgets('Shows Daemon Startup Failed and recovers via Retry when root is granted', (
+    WidgetTester tester,
+  ) async {
+    final logs = LogStore();
+    final backend = FakeBandBackend(rootGranted: true);
+    var attempts = 0;
+    backend.customStart = (_) async {
+      attempts++;
+      if (attempts == 1) {
+        throw const DaemonException(
+          code: 'DAEMON_START_FAILED',
+          message: 'Unsafe native binary path',
+        );
+      }
+    };
+
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: _MemoryStockSnapshotStore(),
+    );
+    addTearDown(() {
+      ctrl.dispose();
+      backend.dispose();
+    });
+
+    await ctrl.initialize();
+    await tester.pumpWidget(BandSelectorApp(controller: ctrl));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Daemon Startup Failed'), findsOneWidget);
+    expect(find.text('Initializing daemon...'), findsNothing);
+    expect(find.text('Retry'), findsOneWidget);
+    expect(find.text('Demo: Dimensity 9300+'), findsOneWidget);
+    expect(find.text('Demo: Snapdragon'), findsOneWidget);
+
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+
+    expect(attempts, 2);
+    expect(find.text('MediaTek Dimensity'), findsOneWidget);
+    expect(find.text('Daemon Startup Failed'), findsNothing);
+  });
 }
 
 class _MemoryStockSnapshotStore extends StockSnapshotStore {

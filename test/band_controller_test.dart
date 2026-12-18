@@ -25,6 +25,7 @@ class FakeBandBackend implements BandBackendClient {
   int? lastSetSlot;
   String? lastResetRawRestoreCmd;
   List<SimSlotInfo> slots = const [];
+  Future<void> Function(String? mockProfile)? customStart;
   Future<BandsSnapshot> Function(int slot)? customGetBands;
   Future<BandsSnapshot> Function(
     int slot,
@@ -137,7 +138,11 @@ class FakeBandBackend implements BandBackendClient {
   };
 
   @override
-  Future<void> start({String? mockProfile}) async {}
+  Future<void> start({String? mockProfile}) async {
+    if (customStart != null) {
+      await customStart!(mockProfile);
+    }
+  }
 
   @override
   Future<void> stop() async {}
@@ -735,6 +740,50 @@ void main() {
     expect(header, contains('[Telephony & SIM]'));
     expect(header, contains('dataRat=NR'));
     expect(header, contains('[Active State & Snapshot]'));
+  });
+
+  test('refreshBands retries initialize when daemon startup failed', () async {
+    final tmp = Directory.systemTemp.createTempSync('band_ctrl_retry_');
+    addTearDown(() {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    });
+    final logs = LogStore(
+      logDirProvider: () async => tmp,
+      exportDirProvider: () async => tmp,
+    );
+    await logs.init();
+    addTearDown(logs.flush);
+
+    final backend = FakeBandBackend(rootGranted: true);
+    addTearDown(backend.dispose);
+
+    var attempts = 0;
+    backend.customStart = (_) async {
+      attempts++;
+      if (attempts == 1) {
+        throw const DaemonException(
+          code: 'DAEMON_START_FAILED',
+          message: 'Simulated startup failure',
+        );
+      }
+    };
+
+    final ctrl = BandController(
+      backend: backend,
+      logs: logs,
+      snapshots: StockSnapshotStore(dirProvider: () async => tmp),
+    );
+    addTearDown(ctrl.dispose);
+
+    await ctrl.initialize();
+    expect(ctrl.probe, isNull);
+    expect(ctrl.lastError, contains('Simulated startup failure'));
+
+    await ctrl.refreshBands();
+    expect(attempts, 2);
+    expect(ctrl.probe, isNotNull);
+    expect(ctrl.lastError, isNull);
+    expect(ctrl.snapshot, isNotNull);
   });
 }
 

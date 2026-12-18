@@ -214,9 +214,21 @@ class _BackendStatusCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final probe = controller.probe;
     final scheme = Theme.of(context).colorScheme;
+    final missingRoot =
+        !controller.rootGranted && controller.activeMockProfile == null;
+    final startupFailed =
+        probe == null && !controller.busy && controller.lastError != null;
+    final showRecoveryActions =
+        probe == null && !controller.busy && (missingRoot || startupFailed);
     final title = probe != null
         ? probe.socFamily
-        : (controller.rootGranted ? 'Initializing daemon...' : 'Root Required');
+        : controller.busy
+        ? 'Initializing daemon...'
+        : missingRoot
+        ? 'Root Required'
+        : startupFailed
+        ? 'Daemon Startup Failed'
+        : 'Initializing daemon...';
     final subtitle = probe != null
         ? '${probe.transport} · SELinux: ${probe.selinuxContext}'
         : 'Manager: ${controller.rootManager} · SELinux: ${controller.selinuxContext}';
@@ -254,7 +266,7 @@ class _BackendStatusCard extends StatelessWidget {
                 ),
               ],
             ),
-            if (!controller.rootGranted && probe == null) ...[
+            if (showRecoveryActions) ...[
               const SizedBox(height: 10),
               Wrap(
                 spacing: 8,
@@ -263,9 +275,22 @@ class _BackendStatusCard extends StatelessWidget {
                   FilledButton.tonal(
                     onPressed: controller.busy
                         ? null
-                        : () => controller.initialize(),
-                    child: const Text('Retry Root'),
+                        : () => controller.initialize(
+                              mockProfile: controller.activeMockProfile,
+                            ),
+                    child: Text(
+                      missingRoot && controller.activeMockProfile == null
+                          ? 'Retry Root'
+                          : 'Retry',
+                    ),
                   ),
+                  if (controller.activeMockProfile != null)
+                    OutlinedButton(
+                      onPressed: controller.busy
+                          ? null
+                          : () => controller.initialize(),
+                      child: const Text('Retry Root'),
+                    ),
                   OutlinedButton(
                     onPressed: controller.busy
                         ? null

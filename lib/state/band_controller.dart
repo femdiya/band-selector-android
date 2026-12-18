@@ -331,6 +331,10 @@ class BandController extends ChangeNotifier {
 
   Future<void> refreshBands({bool keepStaged = false}) async {
     if (_busy || _disposed) return;
+    if (_probe == null) {
+      await initialize(mockProfile: _activeMockProfile);
+      return;
+    }
     final targetSlot = _selectedSlot;
     await _runExclusive((epoch) async {
       try {
