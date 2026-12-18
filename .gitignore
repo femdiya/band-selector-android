@@ -49,6 +49,9 @@ app.*.map.json
 /android/app/src/main/jniLibs/
 *.jks
 *.keystore
+*.p12
+.env
+.env.*
 
 # Rust
 /rust/target/

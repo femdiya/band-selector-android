@@ -1,0 +1,271 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag matching pubspec.yaml (e.g. v1.0.0)"
+        required: true
+        type: string
+      title:
+        description: "GitHub release title (e.g. Band Selector v1.0.0)"
+        required: true
+        type: string
+      notes:
+        description: "Complete GitHub release description (Markdown)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  NDK_VERSION: "30.0.16248370"
+
+jobs:
+  publish-release:
+    name: Build, Sign & Publish Release APK
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+      INPUT_TITLE: ${{ inputs.title }}
+      INPUT_NOTES: ${{ inputs.notes }}
+      INPUT_PRERELEASE: ${{ inputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate release inputs against pubspec.yaml
+        id: meta
+        run: |
+          VERSION_LINE="$(grep -E '^version:[[:space:]]*' pubspec.yaml | head -n1 | awk '{print $2}' | tr -d '\r')"
+          VERSION_NAME="${VERSION_LINE%%+*}"
+          VERSION_CODE="${VERSION_LINE##*+}"
+          if [ -z "${VERSION_NAME}" ] || [ -z "${VERSION_CODE}" ] || [ "${VERSION_LINE}" = "${VERSION_NAME}" ]; then
+            echo "ERROR: Invalid version format in pubspec.yaml: '${VERSION_LINE}'"
+            exit 1
+          fi
+          EXPECTED_TAG="v${VERSION_NAME}"
+          if [ "${INPUT_TAG}" != "${EXPECTED_TAG}" ]; then
+            echo "ERROR: Input tag '${INPUT_TAG}' does not match pubspec.yaml version '${EXPECTED_TAG}'"
+            exit 1
+          fi
+          if [ -z "${INPUT_TITLE}" ]; then
+            echo "ERROR: Release title must not be empty"
+            exit 1
+          fi
+          if [ -z "${INPUT_NOTES}" ]; then
+            echo "ERROR: Release notes must not be empty"
+            exit 1
+          fi
+          if gh release view "${INPUT_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: Release '${INPUT_TAG}' already exists"
+            exit 1
+          fi
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+          echo "apk_name=Band-Selector-${INPUT_TAG}-arm64-v8a.apk" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify signing secrets are configured
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for var in KEYSTORE_B64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "ERROR: Missing required secret for ${var}"
+              exit 1
+            fi
+          done
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/Cargo.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Ensure Android NDK ${{ env.NDK_VERSION }} is available
+        run: |
+          if [ ! -d "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" ]; then
+            yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}"
+          fi
+
+      - name: Check Rust formatting
+        working-directory: rust
+        run: cargo fmt -- --check
+
+      - name: Run Clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit & mock daemon E2E tests
+        working-directory: rust
+        run: cargo test
+
+      - name: Cross-compile bandd for arm64-v8a & verify 16KB ELF alignment
+        working-directory: rust
+        run: |
+          ANDROID_NDK_HOME="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}"
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android28-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${TOOLCHAIN}/llvm-ar"
+          cargo build --target aarch64-linux-android --release --bin bandd
+          READELF="${TOOLCHAIN}/llvm-readelf"
+          "${READELF}" --segments target/aarch64-linux-android/release/bandd | grep "LOAD"
+          if "${READELF}" --segments target/aarch64-linux-android/release/bandd | grep "LOAD" | grep -qv "0x4000"; then
+            echo "ERROR: LOAD segment does not use 16KB (0x4000) alignment"
+            exit 1
+          fi
+          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/bandd ../android/app/src/main/jniLibs/arm64-v8a/libbandd.so
+          chmod +x ../android/app/src/main/jniLibs/arm64-v8a/libbandd.so
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+          pub-cache-key: flutter-pub-:os:-:channel:-:version:-:arch:-${{ hashFiles('pubspec.lock') }}
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: false
+
+      - name: Get Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-pub
+
+      - name: Run Flutter tests
+        run: flutter test --no-pub
+
+      - name: Configure release signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/upload-keystore.jks"
+          printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+          {
+            printf 'storePassword=%s\n' "${KEYSTORE_PASSWORD}"
+            printf 'keyPassword=%s\n' "${KEY_PASSWORD}"
+            printf 'keyAlias=%s\n' "${KEY_ALIAS}"
+            printf 'storeFile=%s\n' "${KEYSTORE_PATH}"
+          } > android/key.properties
+          chmod 600 android/key.properties
+
+      - name: Build signed arm64-only Release APK (R8 Full Mode, un-obfuscated)
+        env:
+          BANDD_SKIP_RUST: "true"
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}"
+          chmod +x android/app/src/main/jniLibs/arm64-v8a/libbandd.so
+          flutter build apk --release --target-platform android-arm64 --no-pub
+
+      - name: Verify APK version, ABIs, R8, and signature
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          APK_SRC="build/app/outputs/flutter-apk/app-release.apk"
+          if [ -s build/app/outputs/mapping/release/missing_rules.txt ]; then
+            echo "ERROR: R8 reported missing rules:"
+            cat build/app/outputs/mapping/release/missing_rules.txt
+            exit 1
+          fi
+          BUILD_TOOLS="$(ls -d "${ANDROID_SDK_ROOT}/build-tools/"* | sort -V | tail -n1)"
+          BADGING="$("${BUILD_TOOLS}/aapt2" dump badging "${APK_SRC}")"
+          echo "${BADGING}" | grep -E "^(package:|sdkVersion:|targetSdkVersion:|native-code:)"
+          echo "${BADGING}" | grep -q "versionName='${VERSION_NAME}'"
+          echo "${BADGING}" | grep -q "versionCode='${VERSION_CODE}'"
+          if ! echo "${BADGING}" | grep -qx "native-code: 'arm64-v8a'"; then
+            echo "ERROR: APK native-code is not strictly arm64-v8a"
+            exit 1
+          fi
+          unzip -l "${APK_SRC}" | grep "lib/arm64-v8a/libbandd.so"
+          if unzip -Z1 "${APK_SRC}" | grep '^lib/' | grep -vq '^lib/arm64-v8a/'; then
+            echo "ERROR: APK contains non-arm64-v8a native libraries"
+            exit 1
+          fi
+          CERTS="$("${BUILD_TOOLS}/apksigner" verify --print-certs "${APK_SRC}")"
+          echo "${CERTS}"
+          if echo "${CERTS}" | grep -q "CN=Android Debug"; then
+            echo "ERROR: APK is signed with debug certificate"
+            exit 1
+          fi
+          cp "${APK_SRC}" "${RUNNER_TEMP}/${APK_NAME}"
+          sha256sum "${RUNNER_TEMP}/${APK_NAME}"
+
+      - name: Create draft release and publish via GITHUB_TOKEN
+        env:
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          printf '%s\n' "${INPUT_NOTES}" > "${NOTES_FILE}"
+          CREATE_ARGS=(
+            release create "${INPUT_TAG}"
+            "${RUNNER_TEMP}/${APK_NAME}"
+            --draft
+            --target "${GITHUB_SHA}"
+            --title "${INPUT_TITLE}"
+            --notes-file "${NOTES_FILE}"
+          )
+          if [ "${INPUT_PRERELEASE}" = "true" ]; then
+            CREATE_ARGS+=(--prerelease)
+          fi
+          gh "${CREATE_ARGS[@]}"
+          gh release edit "${INPUT_TAG}" --draft=false
+
+      - name: Verify published release metadata
+        run: |
+          INFO="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${INPUT_TAG}" --jq '{author: .author.login, draft: .draft, immutable: .immutable, tag: .tag_name, name: .name, assets: [.assets[] | {name, digest, size}]}')"
+          echo "${INFO}"
+          AUTHOR="$(echo "${INFO}" | jq -r '.author')"
+          if [ "${AUTHOR}" != "github-actions[bot]" ]; then
+            echo "ERROR: Expected author github-actions[bot], got '${AUTHOR}'"
+            exit 1
+          fi
+          DRAFT="$(echo "${INFO}" | jq -r '.draft')"
+          if [ "${DRAFT}" != "false" ]; then
+            echo "ERROR: Release is still a draft"
+            exit 1
+          fi
+
+      - name: Clean up signing files
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/upload-keystore.jks" android/key.properties "${RUNNER_TEMP}/release-notes.md"
